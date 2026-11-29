@@ -92,7 +92,7 @@ def safe_path(value):
     require(all(PART.fullmatch(p) and not p.endswith(".") and
                 p.split(".")[0].lower() not in RESERVED for p in parts),
             f"unsafe package path: {value}")
-    require(value.lower() != "manifest.json", "manifest cannot be a payload")
+    require(parts[0].lower() != "manifest.json", "manifest cannot be a payload")
     return value
 
 

@@ -79,6 +79,7 @@ public struct FieldStore: Sendable {
     public let root: URL
     public static let minCaptureSpace = UInt64(256 * RPContainer.block)
     private static let maxProjectJSON = 8 * RPContainer.block
+    private static let revisionLock = NSLock()
 
     public init(root: URL) { self.root = root }
 
@@ -122,6 +123,8 @@ public struct FieldStore: Sendable {
 
     public func save(_ project: FieldProject) throws {
         try project.validate()
+        Self.revisionLock.lock()
+        defer { Self.revisionLock.unlock() }
         let location = try directory(project.id).appendingPathComponent("project.json")
         let onDisk = try load(project.id)
         guard project.revision == onDisk.revision + 1 else { throw RoomError.invalid("项目版本已变化，请重新打开工程") }
@@ -212,6 +215,8 @@ public struct FieldStore: Sendable {
                 if map.state == "recording" {
                     map.state = "interrupted"
                     map.reason = "扫描未正常提交，保留已完成的数据块为独立子图"
+                    map.frameCount = try FieldJournal.records(in: url, section: "frames").count
+                    map.meshCount = try FieldJournal.records(in: url, section: "mesh_chunks").count
                 }
                 return map
             }.sorted { ($0.startedAt, $0.id) < ($1.startedAt, $1.id) }

@@ -66,7 +66,7 @@ final class FieldTests: XCTestCase {
         let restored = try XCTUnwrap(store.list().first)
         XCTAssertEqual(try store.mesh(at: XCTUnwrap(restored.geometryPath), project: project.id).triangles.first?.classification, 7)
         let archive = dir.appendingPathComponent("private.rpscan")
-        try store.export(project, to: archive, appVersion: "0.5.0", schema: nil, summary: false,
+        _ = try store.export(project, to: archive, appVersion: "0.5.0", schema: nil, summary: false,
                          includePhotos: false, coverage: nil, fit: nil)
         let (manifest, _) = try RPContainer.inspect(archive)
         XCTAssertTrue(manifest.files.contains { $0.path == "capture/frames.jsonl" })

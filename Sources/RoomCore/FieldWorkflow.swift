@@ -269,6 +269,7 @@ public extension FieldStore {
     }
 
     private func payloadFiles(in base: URL) throws -> [(String, URL)] {
+        let canonicalPrefix = base.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         var files: [(String, URL)] = []
         for prefix in ["capture", "geometry", "annotations/attachments", "calibration"] {
             let directory = base.appendingPathComponent(prefix)
@@ -283,7 +284,9 @@ public extension FieldStore {
                 let info = try file.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
                 if info.isSymbolicLink == true { throw RoomError.invalid("项目包含意外的文件链接") }
                 if info.isRegularFile == true {
-                    let path = String(file.path.dropFirst(base.path.count + 1))
+                    let canonical = file.resolvingSymlinksInPath().standardizedFileURL.path
+                    guard canonical.hasPrefix(canonicalPrefix) else { throw RoomError.invalid("工程文件位于项目范围外") }
+                    let path = String(canonical.dropFirst(canonicalPrefix.count))
                     // Import also contains a derived package convenience copy.
                     if !["capture/frames.jsonl", "geometry/raw_points.ply", "geometry/room_structure.json"].contains(path) {
                         files.append((path, file))
