@@ -13,6 +13,7 @@ struct SurveyView: View {
     @State private var autoYaw=true
     @State private var yaw="0"
     @State private var result:RoomResult?
+    @State private var surface:SurfaceModel?
     @State private var repeated:RepeatSurvey?
     @State private var calibrationEnabled=false
     @AppStorage("calMeasuredNear") private var measuredNear=""
@@ -32,10 +33,12 @@ struct SurveyView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:20) {
-                    Text("RoomPrecision / 02").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Text("RoomPrecision / 03").font(.caption.monospaced()).foregroundStyle(.secondary)
                     Text("房间精密测绘").font(.largeTitle.bold())
-                    Text("直接扫描或导入 RTAB-Map 的 PLY 点云，拟合房间的六个结构平面。适用于完整、近似矩形的房间。")
+                    Text("扫描真实空间，自动生成三维表面模型与结构尺寸。支持交互查看和导出。")
                         .foregroundStyle(.secondary)
+                    if let surface {ModelPanel(model:surface).id(surface.id)}
+                    if working {ProgressView("正在分析结构尺寸…")}
                     GroupBox("扫描设置") {
                         VStack(alignment:.leading,spacing:12) {
                             Picker("重力轴",selection:$up) { Text("Y 轴").tag(UpAxis.y); Text("Z 轴").tag(UpAxis.z) }.pickerStyle(.segmented)
@@ -61,7 +64,7 @@ struct SurveyView: View {
                     Button { startScan() } label: { Label("直接 LiDAR 扫描",systemImage:"camera.viewfinder").frame(maxWidth:.infinity).padding(8) }.buttonStyle(.borderedProminent).disabled(working)
                     Button { importing=true } label: { Label("导入 1–8 份 PLY 并优化",systemImage:"square.and.arrow.down").frame(maxWidth:.infinity).padding(8) }.buttonStyle(.borderedProminent).disabled(working)
                     Text(source).font(.caption).foregroundStyle(.secondary)
-                    if working { ProgressView("分析点云与房间边界…") }
+
                     if let failure { Text(failure).foregroundStyle(.red) }
                     if let r=result {
                         if let repeatResult=repeated {
@@ -110,7 +113,7 @@ struct SurveyView: View {
                     }
                 }.padding(20)
             }.navigationTitle("精密测绘").navigationBarTitleDisplayMode(.inline)
-        }.sheet(isPresented:$scanning) { LiveScanView(calibration:activeCalibration,recordRGBD:recordRGBD) { clouds,status,archive in processLive(clouds,status:status,archive:archive) } }.fileImporter(isPresented:$importing,allowedContentTypes:[.item],allowsMultipleSelection:true) { selection in
+        }.sheet(isPresented:$scanning) { LiveScanView(calibration:activeCalibration,recordRGBD:recordRGBD) { clouds,status,archive,mesh in processLive(clouds,status:status,archive:archive,mesh:mesh) } }.fileImporter(isPresented:$importing,allowedContentTypes:[.item],allowsMultipleSelection:true) { selection in
             switch selection {case .success(let urls): process(urls);case .failure(let error):failure=error.localizedDescription}
         }
     }
@@ -124,7 +127,8 @@ struct SurveyView: View {
             scanning=true
         } catch {failure=error.localizedDescription}
     }
-    private func processLive(_ clouds:[[Point]],status:String,archive:RGBDArchive?) {
+    private func processLive(_ clouds:[[Point]],status:String,archive:RGBDArchive?,mesh:SurfaceModel?) {
+        surface=mesh ?? clouds.first.flatMap {try? SurfaceModel(vertices:$0,triangles:[],note:"系统未返回表面网格；显示第一轮真实采集点云，不虚构表面。")}
         working=true;result=nil;repeated=nil;files=[];failure=nil;refs=["","",""];source="原生 LiDAR · \(status)";resultCalibration=activeCalibration;rgbdArchive=archive
         Task {
             do { let r=try await Task.detached(priority:.userInitiated) {try PrecisionSurvey.combine(clouds,up:.y)}.value;repeated=r;result=r.combined }
@@ -135,14 +139,15 @@ struct SurveyView: View {
     private func process(_ urls:[URL]) {
         let selectedUp=up, selectedYaw=autoYaw ? nil : Double(yaw)
         if !autoYaw && selectedYaw==nil {failure="请输入有效的方向角度";return}
-        working=true;result=nil;repeated=nil;files=[];failure=nil;refs=["","",""];source=urls.map(\.lastPathComponent).joined(separator:", ");resultCalibration=nil;rgbdArchive=nil
+        surface=nil;working=true;result=nil;repeated=nil;files=[];failure=nil;refs=["","",""];source=urls.map(\.lastPathComponent).joined(separator:", ");resultCalibration=nil;rgbdArchive=nil
         Task {
             do {
-                let r=try await Task.detached(priority:.userInitiated) {
+                let clouds=try await Task.detached(priority:.userInitiated) {
                     guard (1...8).contains(urls.count) else {throw RoomError.invalid("请选择 1–8 份同坐标系点云")}
-                    let clouds=try urls.map {url in let granted=url.startAccessingSecurityScopedResource();defer {if granted {url.stopAccessingSecurityScopedResource()}};return try PLY.load(url:url)}
-                    return try PrecisionSurvey.combine(clouds,up:selectedUp,yawDegrees:selectedYaw)
-                }.value;repeated=r;result=r.combined
+                    return try urls.map {url in let granted=url.startAccessingSecurityScopedResource();defer {if granted {url.stopAccessingSecurityScopedResource()}};return try PLY.load(url:url)}
+                }.value
+                surface=clouds.first.flatMap {try? SurfaceModel(vertices:$0,triangles:[],up:selectedUp,note:"导入点云预览（第一份 PLY）；不凭空补齐未测表面。")}
+                let r=try await Task.detached(priority:.userInitiated) {try PrecisionSurvey.combine(clouds,up:selectedUp,yawDegrees:selectedYaw)}.value;repeated=r;result=r.combined
             } catch {failure=error.localizedDescription}
             working=false
         }

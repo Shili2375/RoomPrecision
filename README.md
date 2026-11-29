@@ -1,4 +1,4 @@
-# RoomPrecision 0.2 — 房间精密测绘研发版
+# RoomPrecision 0.3 — 房间精密测绘研发版
 
 独立 Swift / SwiftUI / ARKit 工程，兼容 RTAB-Map 的米制 PLY 文件，并附 Python RGB-D 离线视觉位姿优化器。**不是 RTAB-Map fork，也未宣称真机达到毫米级精度。** 目标是近似矩形房间的结构长宽高；不包括任意户型、门窗、家具的高精度表面重建。
 
@@ -48,3 +48,9 @@ swift run -c release roomprecision visual-output/refined.ply visual-after y auto
 详见 `TEST_RESULTS.txt`、`OFFLINE_TEST_RESULTS.txt` 和 `CLI_TEST_RESULTS.txt`。合成数据不是实测。仍待真机 SDK 编译及调试、真实房间标定和误差验收、相机 RGB-D 配准实测、内存/速度测试。尚未实现任意户型、门窗识别、TSDF 表面重建、纯 RGB 摄影测量联合束调整或 RTAB-Map 上游集成。当前为可验证的研发源码，而非生产级测绘仪或已发布应用。
 
 云端仓库包含编译所需的源码与测试；原始分发包中的合成 PLY 示例和本地测试日志未随此次提交上传。请以 GitHub Actions 的本次测试与构建结果为准。
+
+## v0.3 实测三维模型
+- 原生 ARKit scene reconstruction（支持时启用 meshWithClassification），完成扫描前复制世界坐标下的 ARMeshAnchor 三角面。
+- 结果页自动显示真实网格，支持旋转、缩放、全屏、线框、点云及隐藏已分类的天花板。无网格时显示实际点云；结构拟合失败不影响模型展示。
+- 独立导出实测 OBJ 和二进制 PLY（Y-up，米），区别于旧版矩形结构包络。语义颜色仅用于预览，非真实纹理贴图。系统网格未应用自定义标定或轮间优化；容量上限 60 万顶点、100 万面，超限提示。
+- 仍须实机验证模型完整性与性能。v0.2 云端编译已通过，v0.3 构建状态以 Actions 为准。

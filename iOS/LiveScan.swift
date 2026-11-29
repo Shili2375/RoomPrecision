@@ -10,18 +10,19 @@ struct LiveScanView: View {
     @StateObject private var capture=LiveCapture()
     let calibration:DepthCalibration?
     let recordRGBD:Bool
-    let onFinish:([[Point]],String,RGBDArchive?)->Void
+    let onFinish:([[Point]],String,RGBDArchive?,SurfaceModel?)->Void
     var body:some View {
         VStack(spacing:12) {
             if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
                 CameraPreview(capture:capture,calibration:calibration,recordRGBD:recordRGBD).clipShape(RoundedRectangle(cornerRadius:16))
                 Text(capture.status).font(.subheadline)
+                Text("实测网格块：\(capture.meshCount) · 完成后自动生成三维模型").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Text("有效帧 \(capture.frames) · 本轮点 \(capture.pointCount) · 已保存 \(capture.lapCount) 轮").font(.caption.monospacedDigit())
                 Text("缓慢沿墙移动，覆盖地板、天花板和四面墙；回到起点。透明、反光表面可能不可靠。") .font(.caption).foregroundStyle(.secondary)
                 if let depth=capture.centerDepthM { Text("中心深度（原始）：\(depth*1000,specifier:"%.1f") mm").font(.caption.monospacedDigit()) }
                 Button("保存本轮，开始重复扫描") {capture.nextLap()}.buttonStyle(.bordered).disabled(capture.pointCount<500 || capture.interrupted || capture.lapCount>=7)
                 if recordRGBD {Text("RGB-D 关键帧：\(capture.keyframeCount) / 90").font(.caption)}
-                Button("完成扫描并拟合") { let points=capture.finish();onFinish(points,capture.status,capture.archive());dismiss() }
+                Button("完成扫描 · 生成三维模型") { let mesh=capture.surface();let points=capture.finish();onFinish(points,capture.status,capture.archive(),mesh);dismiss() }
                     .buttonStyle(.borderedProminent).disabled((capture.pointCount<500 && capture.lapCount==0) || capture.interrupted)
             } else { Text("此设备不支持 ARKit LiDAR 深度采集。请使用 PLY 导入。").padding() }
             Button("取消") {capture.stop();dismiss()}
@@ -42,6 +43,7 @@ struct CameraPreview:UIViewRepresentable {
 final class LiveCapture:NSObject,ObservableObject,ARSessionDelegate {
     @Published private(set) var status="正在初始化追踪…"
     @Published private(set) var frames=0
+    @Published private(set) var meshCount=0
     @Published private(set) var pointCount=0
     private var fusion=DepthFusion(voxelM:0.012,capacity:350_000)
     private var laps:[[Point]]=[]
@@ -58,11 +60,14 @@ final class LiveCapture:NSObject,ObservableObject,ARSessionDelegate {
         guard ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else{return}
         self.calibration=calibration;self.recorder=recordRGBD ? KeyframeRecorder():nil;self.session=session;session.delegate=self;session.delegateQueue=DispatchQueue.main
         let config=ARWorldTrackingConfiguration();config.worldAlignment = .gravity;config.frameSemantics.insert(.sceneDepth)
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {config.sceneReconstruction = .meshWithClassification}
+        else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {config.sceneReconstruction = .mesh}
         active=true;session.run(config,options:[.resetTracking,.removeExistingAnchors])
     }
     func stop(){active=false;session?.pause();session?.delegate=nil}
     func nextLap(){guard fusion.count>=500,laps.count<7 else{return};laps.append(fusion.points());lapCount=laps.count;fusion=DepthFusion(voxelM:0.012,capacity:350_000);pointCount=0;status="开始下一轮，保持同一追踪会话。"}
     func archive()->RGBDArchive? {recorder?.archive(calibration:calibration)}
+    func surface()->SurfaceModel? {MeshCapture.snapshot(session?.currentFrame)}
     func finish()->[[Point]] {stop();if fusion.count>=500 {laps.append(fusion.points())};return laps}
     func sessionWasInterrupted(_ session:ARSession){interrupted=true;status="扫描中断，请取消并重新扫描。"}
     func session(_ session:ARSession,didFailWithError error:Error){interrupted=true;status="采集失败：\(error.localizedDescription)"}
@@ -100,7 +105,7 @@ final class LiveCapture:NSObject,ObservableObject,ARSessionDelegate {
             }
         }
         recorder?.record(frame,width:w,height:h,depth:db,confidence:cb,depthStride:ds,confidenceStride:cs);keyframeCount=recorder?.frames.count ?? 0
-        frames+=1;pointCount=fusion.count
+        frames+=1;pointCount=fusion.count;meshCount=frame.anchors.filter{$0 is ARMeshAnchor}.count
         status=fusion.rejectedAtCapacity>0 ? "达到容量限制；请结束扫描，结果可能覆盖不完整。" : "高置信度深度采集中"
     }
 }
