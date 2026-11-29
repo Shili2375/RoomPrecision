@@ -89,6 +89,9 @@ struct ModelViewport:UIViewRepresentable {
     var markers:[Point] = []
     var boxes:[TwinBox] = []
     var showSurface=true
+    var topDown = false
+    var markerLines: [[Point]] = []
+    var onSurfacePick: ((Point, Point?) -> Void)? = nil
     func makeCoordinator()->Coordinator {Coordinator(self)}
     func makeUIView(context:Context)->SCNView {
         let view=SCNView(frame:.zero)
@@ -139,34 +142,77 @@ struct ModelViewport:UIViewRepresentable {
             let n=SCNNode(geometry:g);n.position=SCNVector3(Float(b.center.x),Float(b.center.y),Float(b.center.z));n.categoryBitMask=2;scene.rootNode.addChildNode(n)
         }
         let camera=SCNNode();camera.camera=SCNCamera();camera.camera?.zNear=0.01;camera.camera?.zFar=Double(size)*20
-        camera.position=SCNVector3(center.x+size*0.95,center.y+size*0.85,center.z+size*1.25);camera.look(at:center);scene.rootNode.addChildNode(camera)
+        if topDown {
+            camera.camera?.usesOrthographicProjection = true
+            camera.camera?.orthographicScale = Double(size)*1.3
+            camera.position = SCNVector3(center.x, center.y+size*2, center.z+size*0.0001)
+        } else {
+            camera.position=SCNVector3(center.x+size*0.95,center.y+size*0.85,center.z+size*1.25)
+        }
+        camera.look(at:center);scene.rootNode.addChildNode(camera)
         let ambient=SCNNode();ambient.light=SCNLight();ambient.light?.type = .ambient;ambient.light?.intensity=650;scene.rootNode.addChildNode(ambient)
         let light=SCNNode();light.light=SCNLight();light.light?.type = .directional;light.light?.intensity=950;light.eulerAngles=SCNVector3(-0.8,0.6,0);scene.rootNode.addChildNode(light)
         view.scene=scene;view.pointOfView=camera;view.defaultCameraController.target=center
-        if onPick != nil {
+        if onPick != nil || onSurfacePick != nil {
             let tap=UITapGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.pick(_:)))
             view.addGestureRecognizer(tap)
         }
         context.coordinator.updateMarkers(view,markers:markers)
+        context.coordinator.updateLines(view, lines: markerLines)
         return view
     }
-    func updateUIView(_ uiView:SCNView,context:Context){context.coordinator.parent=self;context.coordinator.updateMarkers(uiView,markers:markers)}
+    func updateUIView(_ uiView:SCNView,context:Context){
+        context.coordinator.parent=self
+        context.coordinator.updateMarkers(uiView,markers:markers)
+        context.coordinator.updateLines(uiView, lines: markerLines)
+    }
     final class Coordinator:NSObject {
         var parent:ModelViewport
         var markerNodes:[SCNNode]=[]
         var lastMarkers:[Point]=[]
+        var lineNodes: [SCNNode] = []
+        var lastLineCoordinates: [[[Double]]] = []
         init(_ parent:ModelViewport){self.parent=parent}
         @objc func pick(_ g:UITapGestureRecognizer){
-            guard let view=g.view as? SCNView,let callback=parent.onPick else{return}
+            guard let view=g.view as? SCNView else{return}
+            func pick(_ point: Point, normal: Point?) {
+                parent.onPick?(point)
+                parent.onSurfacePick?(point, normal)
+            }
             let p=g.location(in:view)
             if parent.model.isMesh && parent.mode != .points {
                 guard let hit=view.hitTest(p,options:[.categoryBitMask:1,.backFaceCulling:false]).first else{return}
-                let q=hit.worldCoordinates;callback(Point(Double(q.x),Double(q.y),Double(q.z)));return
+                let q=hit.worldCoordinates,n=hit.worldNormal
+                pick(Point(Double(q.x),Double(q.y),Double(q.z)),normal:Point(Double(n.x),Double(n.y),Double(n.z)).unit)
+                return
             }
             let points=parent.model.vertices,step=max(1,(points.count-1)/30000+1)
             var best:Point?,distance:CGFloat=20,depth:Float=1
             for i in Swift.stride(from:0,to:points.count,by:step){let q=parent.model.yUp(points[i]),v=view.projectPoint(SCNVector3(Float(q.x),Float(q.y),Float(q.z)));guard v.z>=0,v.z<=1 else{continue};let d=hypot(CGFloat(v.x)-p.x,CGFloat(v.y)-p.y);if d<distance-0.5 || (abs(d-distance)<=0.5 && v.z<depth){best=q;distance=d;depth=v.z}}
-            if let best{callback(best)}
+            if let best { pick(best, normal: nil) }
+        }
+        func updateLines(_ view: SCNView, lines: [[Point]]) {
+            let coordinates = lines.map { $0.map(\.components) }
+            guard coordinates != lastLineCoordinates else { return }
+            lastLineCoordinates = coordinates
+            lineNodes.forEach { $0.removeFromParentNode() }
+            lineNodes = []
+            guard let root = view.scene?.rootNode else { return }
+            for line in lines where line.count >= 2 {
+                let points = line.map { SCNVector3(Float($0.x), Float($0.y), Float($0.z)) }
+                let ids = (1..<line.count).flatMap { [UInt32($0-1), UInt32($0)] }
+                let element = SCNGeometryElement(data: ids.withUnsafeBufferPointer { Data(buffer: $0) },
+                                                 primitiveType: .line, primitiveCount: line.count-1, bytesPerIndex: 4)
+                let geometry = SCNGeometry(sources: [SCNGeometrySource(vertices: points)], elements: [element])
+                let material = SCNMaterial()
+                material.diffuse.contents = UIColor.systemYellow
+                material.lightingModel = .constant
+                geometry.materials = [material]
+                let node = SCNNode(geometry: geometry)
+                node.categoryBitMask = 2
+                root.addChildNode(node)
+                lineNodes.append(node)
+            }
         }
         func updateMarkers(_ view:SCNView,markers:[Point]){
             if markers.count==lastMarkers.count && zip(markers,lastMarkers).allSatisfy({$0.0.x==$0.1.x && $0.0.y==$0.1.y && $0.0.z==$0.1.z}){return}

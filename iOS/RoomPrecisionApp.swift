@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 import RoomCore
 
 @main struct RoomPrecisionApp: App {
-    var body: some Scene { WindowGroup { SurveyView() } }
+    var body: some Scene { WindowGroup { FieldHome() } }
 }
 private struct TwinLaunch:Identifiable {let id=UUID();let source:SurfaceModel;let yaw:Double;let archive:RGBDArchive?;var restored:TwinDocument?=nil}
 struct SurveyView: View {
