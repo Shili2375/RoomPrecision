@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
+from scipy.spatial import cKDTree
 
 AXIS = np.diag([1., -1., -1., 1.])  # OpenCV camera -> ARKit camera
 
@@ -75,6 +76,96 @@ def vec(t):return np.r_[t[:3,3],Rotation.from_matrix(t[:3,:3]).as_rotvec()]
 def tf(v):
     t=np.eye(4);t[:3,:3]=Rotation.from_rotvec(v[3:]).as_matrix();t[:3,3]=v[:3];return t
 
+
+def surface_samples(frame):
+    """Sample normals only where a depth neighborhood supports a surface."""
+    d = frame["depth"]
+    h, w = d.shape
+    y, x = np.mgrid[1:h-1:3, 1:w-1:3]
+    y, x = y.ravel(), x.ravel()
+    neighbors = np.stack([d[y, x], d[y, x-1], d[y, x+1], d[y-1, x], d[y+1, x]], axis=1)
+    valid = np.isfinite(neighbors).all(axis=1)
+    valid &= np.ptp(np.where(np.isfinite(neighbors), neighbors, 0), axis=1) < 0.065
+    x, y, depths = x[valid], y[valid], neighbors[valid]
+
+    def at(idx, dx, dy):
+        px = np.column_stack(((x+dx)*frame["width"]/w, (y+dy)*frame["height"]/h))
+        return backproject(px, depths[:, idx], frame["K"])
+
+    xyz = at(0, 0, 0)
+    normals = np.cross(at(2, 1, 0)-at(1, -1, 0), at(4, 0, 1)-at(3, 0, -1))
+    magnitude = np.linalg.norm(normals, axis=1)
+    good = magnitude > 1e-9
+    return xyz[good], normals[good]/magnitude[good, None]
+
+
+def geometry_edge(source, target, normals, prior, tree=None):
+    """Robust point-to-plane edge with overlap, rank and prior-drift gates."""
+    if min(len(source), len(target)) < 100:
+        return None
+    tree = tree if tree is not None else cKDTree(target)
+    estimate = prior.copy()
+    for _ in range(10):
+        xyz = source @ estimate[:3, :3].T + estimate[:3, 3]
+        distance, index = tree.query(xyz)
+        keep = distance < .075
+        n = np.count_nonzero(keep)
+        if n < 100 or n < len(source)*.45:
+            return None
+        xyz, q, normal = xyz[keep], target[index[keep]], normals[index[keep]]
+        residual = np.einsum("ij,ij->i", xyz-q, normal)
+        weight = (1 + (residual/.012)**2)**-.5
+        jacobian = np.column_stack((normal, np.cross(xyz, normal)))
+        step, _, rank, singular = np.linalg.lstsq(jacobian*weight[:, None], -residual*weight, rcond=1e-4)
+        if rank < 6 or singular[-1]/singular[0] < .015:
+            return None
+        estimate = tf(step) @ estimate
+        if np.linalg.norm(step) < .0001:
+            break
+    xyz = source @ estimate[:3, :3].T + estimate[:3, 3]
+    distance, index = tree.query(xyz)
+    keep = distance < .075
+    n = int(np.count_nonzero(keep))
+    if n < 100 or n < len(source)*.45:
+        return None
+    residual = np.einsum("ij,ij->i", xyz[keep]-target[index[keep]], normals[index[keep]])
+    rms = float(np.sqrt(np.mean(residual*residual)))
+    change = np.linalg.inv(prior) @ estimate
+    if rms > .024 or np.linalg.norm(change[:3, 3]) > .18 or Rotation.from_matrix(change[:3, :3]).magnitude() > .16:
+        return None
+    return estimate, min(n, 150), max(1., rms/.008)
+
+
+def observations(frames, mode):
+    priors = [f["pose"] for f in frames]
+    edges = []
+    counts = {"visual": 0, "geometric": 0, "joint": 0, "loop": 0, "pairs": 0}
+    surface = [surface_samples(f) for f in frames] if mode in ("geometry", "joint") else []
+    trees = [cKDTree(points) if len(points) else None for points, _ in surface]
+    for j, b in enumerate(frames):
+        candidates = set(range(max(0, j-3), j))
+        distant = [i for i in range(j-4) if np.linalg.norm(priors[i][:3, 3]-priors[j][:3, 3]) < 1.5]
+        candidates.update(sorted(distant, key=lambda i: np.linalg.norm(priors[i][:3, 3]-priors[j][:3, 3]))[:4])
+        for i in sorted(candidates):
+            counts["pairs"] += 1
+            visual = visual_edge(frames[i], b) if mode in ("visual", "joint") else None
+            geometric = geometry_edge(surface[i][0], *surface[j], np.linalg.inv(priors[j]) @ priors[i], trees[j]) if surface else None
+            if visual:
+                counts["visual"] += 1
+            if geometric:
+                counts["geometric"] += 1
+            if visual and geometric:
+                relative = np.linalg.inv(visual[0]) @ geometric[0]
+                if np.linalg.norm(relative[:3, 3]) <= .05 and Rotation.from_matrix(relative[:3, :3]).magnitude() <= .06:
+                    counts["joint"] += 1
+                    edges.append((i, j, *geometric))
+                # Conflicting depth-only edges do not amplify a separate estimate.
+            edge = visual or geometric
+            if edge:
+                counts["loop"] += int(j-i > 3)
+                edges.append((i, j, *edge))
+    return priors, edges, counts
+
 def optimize(priors,edges):
     if not edges:return priors,{'visualEdges':0,'optimized':False}
     def poses(x):return [priors[0]]+[tf(x[i*6:i*6+6])@p for i,p in enumerate(priors[1:])]
@@ -112,14 +203,27 @@ def write_ply(path,a):
     with open(path,'wb') as f:f.write(header.encode());f.write(a.astype('<f4').tobytes())
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('archive');parser.add_argument('output');args=parser.parse_args();frames=load_archive(args.archive);prior=[f['pose'] for f in frames];edges=[]
-    for j,b in enumerate(frames):
-        candidates=set(range(max(0,j-3),j))
-        # Non-adjacent loop candidates within 1.5 m of the estimated camera location.
-        distant=[i for i in range(j-4) if np.linalg.norm(prior[i][:3,3]-prior[j][:3,3])<1.5]
-        candidates.update(sorted(distant,key=lambda i:np.linalg.norm(prior[i][:3,3]-prior[j][:3,3]))[:4])
-        for i in sorted(candidates):
-            e=visual_edge(frames[i],b)
-            if e:edges.append((i,j,*e))
-    poses,report=optimize(prior,edges);out=Path(args.output);out.mkdir(parents=True,exist_ok=True);write_ply(out/'prior.ply',cloud(frames,prior));write_ply(out/'refined.ply',cloud(frames,poses));report.update(frames=len(frames),nonAdjacentEdges=sum(j-i>3 for i,j,*_ in edges),warning='Pose residuals are not absolute survey accuracy; compare independently measured dimensions.');(out/'visual-report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+    from rp_rgbd import load_submap
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--submap")
+    parser.add_argument("--max-frames", type=int, default=90)
+    parser.add_argument("--mode", choices=["prior", "visual", "geometry", "joint"], default="visual")
+    args = parser.parse_args()
+    if args.archive.suffix.lower() == ".rpscan":
+        frames, source = load_submap(args.archive, args.submap, args.max_frames)
+    else:
+        frames, source = load_archive(args.archive), {"input": "legacy_rgbd_json"}
+    prior, edges, counts = observations(frames, args.mode)
+    poses, report = optimize(prior, edges)
+    args.output.mkdir(parents=True, exist_ok=True)
+    write_ply(args.output / "prior.ply", cloud(frames, prior))
+    write_ply(args.output / "refined.ply", cloud(frames, poses))
+    np.save(args.output / "camera-to-world.npy", np.asarray(poses), allow_pickle=False)
+    report.update(source, frames=len(frames), nonAdjacentEdges=counts["loop"], mode=args.mode, edgeCounts=counts,
+                  warning="Pose residuals are not absolute survey accuracy; compare independently measured dimensions.")
+    text = json.dumps(report, indent=2)
+    (args.output / "visual-report.json").write_text(text, encoding="utf-8")
+    print(text)
 if __name__=='__main__':main()

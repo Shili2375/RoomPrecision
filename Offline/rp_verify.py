@@ -129,6 +129,8 @@ def _items(records, callback, rows):
 def verify(root, manifest, fingerprint, as_built, designed=None, unresolved=()):
     inputs = Inputs.read(root)
     rows = []
+    if manifest.get("conversionEvidence", {}).get("status") == "UNKNOWN":
+        rows.append(_row("source_conversion", True, "UNKNOWN", "third-party unit and pose evidence remains unverified"))
     baseline = _read(as_built, rows, "as_built_glb")
     target = _read(designed, rows, "designed_glb") if designed else None
     if baseline is not None:
@@ -137,6 +139,10 @@ def verify(root, manifest, fingerprint, as_built, designed=None, unresolved=()):
         for identifier in sorted(inputs.objects.keys() - baseline.keys()):
             obj = inputs.objects[identifier]
             rows.append(_row(identifier, bool(obj.get("required")), "FAIL", "registered object missing in model"))
+        for identifier in sorted(inputs.objects.keys() & baseline.keys()):
+            obj = inputs.objects[identifier]
+            if obj.get("required") is True and obj.get("state") != "confirmed":
+                rows.append(_row(identifier, True, "UNKNOWN", "required object and reference geometry need confirmation"))
     if baseline is not None and target is not None:
         # v1 supports additions of installation envelopes. Undeclared scene edits
         # are visible even if none of the changed surfaces has a numeric dimension.

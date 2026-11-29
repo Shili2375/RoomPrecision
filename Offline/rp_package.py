@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
@@ -29,6 +30,8 @@ COORDINATES = {
     "cameraConvention": "ARKit +Y up, -Z forward; image origin top-left",
     "roomAxes": "X/Z horizontal; Y vertical",
 }
+EXTERNAL_KEYS = {"sourceProvider", "sourceVersion", "sourceExportFormat", "sourceArchiveHash",
+                 "importerVersion", "conversionEvidence", "transformSource"}
 
 
 def require(condition, message):
@@ -86,6 +89,17 @@ def file_hash(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def native_path(path):
+    """Preserve validated long nested capture paths on Windows."""
+    result = Path(path).absolute()
+    if os.name != "nt":
+        return result
+    name = str(result)
+    if name.startswith("\\\\?\\"):
+        return result
+    return Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
+
+
 def safe_path(value):
     require(isinstance(value, str) and 0 < len(value) <= 512, "invalid package path")
     parts = value.split("/")
@@ -119,7 +133,7 @@ def validate_rigid(elements):
 def validate_manifest(m):
     required = {"schemaVersion", "kind", "projectId", "captureRevision", "createdAt", "appVersion",
                 "device", "os", "unit", "coordinates", "files", "missing", "sources", "state"}
-    require(isinstance(m, dict) and required <= m.keys() <= required | {"inputManifestHash", "tools"},
+    require(isinstance(m, dict) and required <= m.keys() <= required | {"inputManifestHash", "tools"} | EXTERNAL_KEYS,
             "invalid manifest members")
     require(type(m["schemaVersion"]) is int and m["schemaVersion"] == 1, "unsupported package schema")
     require(m["kind"] in ("scan", "summary", "result") and uuid_string(m["projectId"])
@@ -144,6 +158,13 @@ def validate_manifest(m):
     else:
         require(m["state"] == "draft" and "inputManifestHash" not in m and "tools" not in m,
                 "invalid scan state")
+    if EXTERNAL_KEYS & m.keys():
+        require(EXTERNAL_KEYS <= m.keys() and digest_string(m["sourceArchiveHash"])
+                and all(_string(m[k]) for k in EXTERNAL_KEYS - {"sourceArchiveHash", "conversionEvidence"})
+                and isinstance(m["conversionEvidence"], dict)
+                and m["conversionEvidence"].get("status") in ("SYNTHETIC", "UNKNOWN")
+                and all(_string(k) and _string(v, 2048) for k, v in m["conversionEvidence"].items()),
+                "invalid third-party conversion evidence")
     entries = m["files"]
     require(isinstance(entries, list) and 0 < len(entries) <= MAX_ENTRIES, "invalid entry count")
     names, parents = set(), set()
@@ -211,7 +232,7 @@ def inspect(path, destination=None):
             for e in manifest["files"]:
                 require(_stream(source, e["bytes"]) == e["sha256"], f"SHA-256 mismatch: {e['path']}")
         else:
-            dest = Path(destination)
+            dest = native_path(destination)
             free = shutil.disk_usage(dest.parent).free
             require(free >= sum(e["bytes"] for e in manifest["files"]) + 32 * BLOCK,
                     "insufficient free disk space")
@@ -233,7 +254,7 @@ def inspect(path, destination=None):
 
 @contextmanager
 def contents(path):
-    with tempfile.TemporaryDirectory(prefix="roomprecision-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="roomprecision-", dir=native_path(tempfile.gettempdir())) as temporary:
         root = Path(temporary) / "package"
         manifest, fingerprint = inspect(path, root)
         yield root, manifest, fingerprint

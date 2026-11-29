@@ -15,6 +15,9 @@ public struct FieldFrame: Identifiable, Codable, Sendable {
     public var depth: String?
     public var confidence: String?
     public var smoothedDepth: String?
+    public var motion: CaptureQuality.Motion?
+    public var imageQuality: CaptureQuality.Image?
+    public var imageDecision: String?
 
     public init(submapId: String, timestamp: Double, cameraToWorld: [Double], intrinsics: [Double],
                 width: Int, height: Int, depthWidth: Int? = nil, depthHeight: Int? = nil, imageKind: String? = nil) {
@@ -42,6 +45,7 @@ public struct FieldSubmap: Identifiable, Codable, Sendable {
     public var loopGapMM: Double?
     public var calibration: DepthCalibration?
     public var registration: Alignment?
+    public var fusionMode: String?
 
     public init(id: String = RPContainer.newID(), calibration: DepthCalibration? = nil) {
         self.id = id
@@ -53,9 +57,14 @@ public struct FieldSubmap: Identifiable, Codable, Sendable {
 }
 
 public struct FieldCoverage: Codable, Sendable {
+    public struct Gap: Codable, Sendable {
+        public let centerM: Point
+        public let fittedFace: Int
+    }
     public var observedCells: Int
     public var cellSizeM: Double
     public var faces: [Face]?
+    public var unobservedFittedCells: [Gap]
     public var warnings: [String]
 
     public init(model: SurfaceModel?, fit: RoomResult?, submaps: [FieldSubmap]) {
@@ -69,9 +78,48 @@ public struct FieldCoverage: Codable, Sendable {
         }
         observedCells = cells.count
         faces = fit?.faces
+        unobservedFittedCells = []
         warnings = fit?.warnings ?? ["缺少充分结构数据，完整范围未知"]
         if submaps.contains(where: { $0.worldFromSubmap == nil }) { warnings.append("存在未配准的独立采集块") }
         if submaps.contains(where: { $0.droppedFrames > 0 }) { warnings.append("存在因热、负载或空间限制跳过的采集帧") }
+        if let fit, fit.upAxis == .y, fit.faces.count == 6, !points.isEmpty {
+            unobservedFittedCells = Self.gaps(points: points, step: step, fit: fit)
+        }
+    }
+
+    private static func gaps(points: [Point], step: Int, fit: RoomResult) -> [Gap] {
+        let theta = fit.yawDegrees * .pi/180
+        let c = cos(theta), s = sin(theta)
+        let low = [fit.faces[0].coordinateM, fit.faces[2].coordinateM, fit.faces[4].coordinateM]
+        let high = [fit.faces[1].coordinateM, fit.faces[3].coordinateM, fit.faces[5].coordinateM]
+        guard (0..<3).allSatisfy({ high[$0]-low[$0] > 0.3 }) else { return [] }
+        let projected = stride(from: 0, to: points.count, by: step).map { i -> SIMD3<Double> in
+            let p = points[i]
+            return SIMD3(c*p.x+s*p.z, -s*p.x+c*p.z, p.y)
+        }
+        let grid = 6
+        var missing: [Gap] = []
+        for face in fit.faces.indices {
+            let axis = face/2
+            let coordinate = fit.faces[face].coordinateM
+            let a = (axis+1)%3, b = (axis+2)%3
+            let spanA = high[a]-low[a], spanB = high[b]-low[b]
+            var seen: Set<Int> = []
+            for p in projected where abs(p[axis]-coordinate) <= 0.06 {
+                let u = (p[a]-low[a])/spanA, v = (p[b]-low[b])/spanB
+                if (0...1).contains(u), (0...1).contains(v) {
+                    seen.insert(min(grid-1, Int(u*Double(grid)))*grid + min(grid-1, Int(v*Double(grid))))
+                }
+            }
+            for index in 0..<(grid*grid) where !seen.contains(index) {
+                var p = SIMD3<Double>(repeating: 0)
+                p[axis] = coordinate
+                p[a] = low[a] + (Double(index/grid)+0.5)*spanA/Double(grid)
+                p[b] = low[b] + (Double(index%grid)+0.5)*spanB/Double(grid)
+                missing.append(Gap(centerM: Point(c*p[0]-s*p[1], p[2], s*p[0]+c*p[1]), fittedFace: face))
+            }
+        }
+        return missing
     }
 }
 

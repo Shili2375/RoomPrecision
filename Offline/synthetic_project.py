@@ -65,7 +65,7 @@ def create(directory, incomplete=False):
                   offsets=[dict(referenceFeatureId=features["desktop/x/max"]["id"], valueMM=20),
                            dict(referenceFeatureId=features["desktop/z/max"]["id"], valueMM=30)])
     payloads = {
-        "objects/object_registry.json": [dict(id=id_, name=name, required=True) for name, id_ in objects.items()],
+        "objects/object_registry.json": [dict(id=id_, name=name, required=True, state="confirmed") for name, id_ in objects.items()],
         "objects/feature_registry.json": list(features.values()),
         "annotations/spatial_points.json": [anchor],
         "annotations/design_requests.json": [design],

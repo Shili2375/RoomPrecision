@@ -61,6 +61,41 @@ public struct RPPackageManifest: Codable, Sendable {
     public var state = "draft"
     public var inputManifestHash: String?
     public var tools: [String: String]?
+    public var sourceProvider: String?
+    public var sourceVersion: String?
+    public var sourceExportFormat: String?
+    public var sourceArchiveHash: String?
+    public var importerVersion: String?
+    public var conversionEvidence: [String: String]?
+    public var transformSource: String?
+
+    public struct ExternalSource: Codable, Sendable {
+        public let sourceProvider: String
+        public let sourceVersion: String
+        public let sourceExportFormat: String
+        public let sourceArchiveHash: String
+        public let importerVersion: String
+        public let conversionEvidence: [String: String]
+        public let transformSource: String
+    }
+
+    public var externalSource: ExternalSource? {
+        guard let sourceProvider, let sourceVersion, let sourceExportFormat, let sourceArchiveHash,
+              let importerVersion, let conversionEvidence, let transformSource else { return nil }
+        return ExternalSource(sourceProvider: sourceProvider, sourceVersion: sourceVersion,
+                              sourceExportFormat: sourceExportFormat, sourceArchiveHash: sourceArchiveHash,
+                              importerVersion: importerVersion, conversionEvidence: conversionEvidence, transformSource: transformSource)
+    }
+
+    public mutating func attach(_ source: ExternalSource) {
+        sourceProvider = source.sourceProvider
+        sourceVersion = source.sourceVersion
+        sourceExportFormat = source.sourceExportFormat
+        sourceArchiveHash = source.sourceArchiveHash
+        importerVersion = source.importerVersion
+        conversionEvidence = source.conversionEvidence
+        transformSource = source.transformSource
+    }
 
     public init(kind: String, projectId: String, captureRevision: Int, createdAt: String, appVersion: String,
                 device: String, os: String, worldFromCapture: [Double]?, missing: [Missing], sources: [String]) {
@@ -168,6 +203,16 @@ public enum RPContainer {
         } else {
             guard ["scan", "summary"].contains(m.kind), m.state == "draft", m.tools == nil, m.inputManifestHash == nil else {
                 throw RoomError.invalid("无效的采集工程状态")
+            }
+        }
+        if [m.sourceProvider, m.sourceVersion, m.sourceExportFormat, m.sourceArchiveHash, m.importerVersion, m.transformSource]
+            .contains(where: { $0 != nil }) || m.conversionEvidence != nil {
+            guard let source = m.externalSource, isHash(source.sourceArchiveHash),
+                  [source.sourceProvider, source.sourceVersion, source.sourceExportFormat, source.importerVersion, source.transformSource]
+                    .allSatisfy({ text($0) }),
+                  let status = source.conversionEvidence["status"], ["SYNTHETIC", "UNKNOWN"].contains(status),
+                  source.conversionEvidence.allSatisfy({ text($0.key) && text($0.value, limit: 2048) }) else {
+                throw RoomError.invalid("第三方采集转换记录无效")
             }
         }
 

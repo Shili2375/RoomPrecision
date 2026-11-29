@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 struct FieldProjectView: View {
     private enum Layer: String, CaseIterable {
-        case mesh = "实测网格", points = "点云", plan = "俯视", objects = "语义结构"
+        case mesh = "网格", points = "点云", plan = "俯视", objects = "语义", calibrated = "校正"
     }
     let store: FieldStore
     let id: String
@@ -18,6 +18,7 @@ struct FieldProjectView: View {
     @State private var configureCapture = false
     @State private var calibration: DepthCalibration?
     @State private var photos = true
+    @AppStorage("field.capture.weightedFusion") private var weightedFusion = false
     @State private var busy = false
     @State private var message: String?
     @State private var pending: [FieldAnchor] = []
@@ -34,6 +35,9 @@ struct FieldProjectView: View {
     @State private var modelResult: FieldModelResult?
     @State private var previousEdit: FieldProject?
     @State private var markedAnchor: String?
+    @State private var correction: TwinCorrection?
+    @State private var calibratedMesh: SurfaceModel?
+    @State private var showGaps = false
 
     var body: some View {
         ScrollView {
@@ -54,7 +58,7 @@ struct FieldProjectView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await reload() }
         .sheet(isPresented: $configureCapture) {
-            CaptureSettings(photos: $photos) { value in
+            CaptureSettings(photos: $photos, weightedFusion: $weightedFusion) { value in
                 calibration = value
                 configureCapture = false
                 Task { @MainActor in
@@ -65,7 +69,8 @@ struct FieldProjectView: View {
         }
         .fullScreenCover(isPresented: $capture) {
             if let project {
-                FieldCaptureView(store: store, project: project, calibration: calibration, photos: photos, finish: commitCapture)
+                FieldCaptureView(store: store, project: project, calibration: calibration, photos: photos,
+                                 weightedFusion: weightedFusion, finish: commitCapture)
             }
         }
         .sheet(isPresented: $markEditor, onDismiss: { editingMark = nil }) {
@@ -131,24 +136,32 @@ struct FieldProjectView: View {
         if let model = selectedSubmap == nil ? scene?.mesh : isolatedModel {
             VStack(alignment: .leading, spacing: 8) {
                 Picker("模型", selection: $layer) {
-                    ForEach(Layer.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    ForEach(Layer.allCases.filter { $0 != .calibrated || calibratedMesh != nil && selectedSubmap == nil },
+                            id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented)
-                let display = layer == .points && selectedSubmap == nil ? scene?.cloud ?? model : model
+                let display = layer == .calibrated ? calibratedMesh ?? model :
+                    layer == .points && selectedSubmap == nil ? scene?.cloud ?? model : model
                 let pointMode = layer == .points || !display.isMesh
                 let main = selectedSubmap == nil
-                let markerPoints = main ? ((markedAnchor.flatMap { id in project.anchors.first { $0.id == id } }
+                let canAnnotate = main && layer != .calibrated
+                let markerPoints = canAnnotate ? ((markedAnchor.flatMap { id in project.anchors.first { $0.id == id && $0.state == "bound" } }
                     .map { [$0.worldM] } ?? []) + pending.map(\.worldM)) : []
-                let lines = main ? visibleLines(project) : []
+                let lines = canAnnotate ? visibleLines(project) : []
                 let objects = main && layer == .objects ? project.objects.map(\.box) : []
+                let gaps = main && showGaps ? scene?.coverage.unobservedFittedCells ?? [] : []
+                let visibleGaps = gaps.filter { !hideCeiling || $0.fittedFace != 5 }.map(\.centerM)
                 ModelViewport(model: display, mode: pointMode ? .points : .surface, hideCeiling: hideCeiling,
                               markers: markerPoints, boxes: objects, showSurface: layer != .objects || objects.isEmpty,
-                              topDown: layer == .plan, markerLines: lines, onSurfacePick: { p, normal in
-                    if main && layer != .objects && picking { pick(p, normal: normal, project: project) }
+                              topDown: layer == .plan, markerLines: lines, gapPoints: visibleGaps, onSurfacePick: { p, normal in
+                    if canAnnotate && layer != .objects && picking { pick(p, normal: normal, project: project) }
                 })
                 .id("\(display.id)-\(layer.rawValue)-\(hideCeiling)-\(project.revision)")
                 .frame(height: 340).clipShape(RoundedRectangle(cornerRadius: 16))
                 Toggle("隐藏已分类的天花板", isOn: $hideCeiling).font(.caption)
-                if main {
+                if main && !(scene?.coverage.unobservedFittedCells.isEmpty ?? true) {
+                    Toggle("标出拟合范围内缺少观测的区域", isOn: $showGaps).font(.caption)
+                }
+                if canAnnotate {
                     Toggle("在模型上选点", isOn: $picking)
                     if picking {
                         HStack {
@@ -169,8 +182,10 @@ struct FieldProjectView: View {
                             }.disabled(busy)
                         }
                     }
-                } else {
+                } else if !main {
                     Text("独立坐标预览 · 未完成与主模型的配准").font(.caption).foregroundStyle(.orange)
+                } else {
+                    Text("应用轴向量具约束后的预览 · 请在原始坐标层记录新标注").font(.caption)
                 }
             }
         }
@@ -275,7 +290,8 @@ struct FieldProjectView: View {
                     Text("观测体素 \(scene.coverage.observedCells) · 体素边长 250 mm").font(.caption)
                     ForEach(scene.coverage.warnings, id: \.self) { Text($0).font(.caption).foregroundStyle(.orange) }
                     if let fit = scene.fit {
-                        ForEach(Array(zip(["X−", "X+", "Z−", "Z+", "Y−", "Y+"], fit.faces)), id: \.0) { side, face in
+                        Text("结构轴相对采集坐标旋转 \(fit.yawDegrees, specifier: "%.2f")°").font(.caption)
+                        ForEach(Array(zip(["A−", "A+", "B−", "B+", "地板", "天花板"], fit.faces)), id: \.0) { side, face in
                             Text("\(side) 面 · 拟合面覆盖 \(face.coverage * 100, specifier: "%.0f")% · 残差 P95 \(face.p95ResidualMM, specifier: "%.1f") mm")
                                 .font(.caption.monospacedDigit())
                         }
@@ -285,6 +301,14 @@ struct FieldProjectView: View {
                     .font(.caption)
                 Text("已记录独立量具约束 \(project.measurements.filter { $0.role == .validation }.count) · 全屋覆盖率未知")
                     .font(.caption)
+                Button("计算量具约束校正") { calculateCorrection(project) }.buttonStyle(.bordered)
+                    .disabled(busy || scene?.mesh == nil || !project.measurements.contains { $0.role == .calibration && $0.kind == .axisDistance })
+                if let correction {
+                    ForEach(correction.checks) { check in
+                        Text("\(check.name) · \(check.role.title) · 几何差 \(check.residualMM, specifier: "%+.2f") mm")
+                            .font(.caption.monospacedDigit())
+                    }
+                }
                 if let when = project.review.reviewedAt {
                     Text("\(project.review.reviewer) · \(when) · 已检查 \(project.review.checks.values.filter { $0 }.count)/4")
                         .font(.caption2)
@@ -355,6 +379,7 @@ struct FieldProjectView: View {
             try store.save(revised)
             previousEdit = original
             project = revised
+            clearCorrection()
             exported = nil
             message = nil
         } catch { message = error.localizedDescription }
@@ -369,6 +394,7 @@ struct FieldProjectView: View {
             previousEdit = nil
             exported = nil
             project = restored
+            clearCorrection()
         } catch { message = error.localizedDescription }
     }
 
@@ -441,6 +467,7 @@ struct FieldProjectView: View {
                 await reload()
                 message = notice
                 previousEdit = nil
+                clearCorrection()
                 exported = nil
                 pending = []
             } catch {
@@ -475,6 +502,36 @@ struct FieldProjectView: View {
                 busy = false
                 message = "房间未满足固定轴向的六面结构条件。\(error.localizedDescription)"
             }
+        }
+    }
+
+    private func clearCorrection() {
+        correction = nil
+        calibratedMesh = nil
+        if layer == .calibrated { layer = .mesh }
+    }
+
+    private func calculateCorrection(_ project: FieldProject) {
+        guard let model = scene?.mesh else { return }
+        let store = store
+        busy = true
+        clearCorrection()
+        Task {
+            defer { busy = false }
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    let input = store.axisConstraints(project)
+                    guard input.contains(where: { $0.role == .calibration }) else {
+                        throw RoomError.invalid("需提供带有效锚点、独立量具、不确定度的轴向校正记录")
+                    }
+                    let fit = try TwinSolver.solve(input)
+                    return (fit, fit.consistent ? try fit.corrected(model) : nil)
+                }.value
+                correction = result.0
+                calibratedMesh = result.1
+                if result.1 != nil { layer = .calibrated; selectedSubmap = nil; message = nil }
+                else { message = "校正约束相互冲突，请复核测量基准和读数。" }
+            } catch { message = error.localizedDescription }
         }
     }
 

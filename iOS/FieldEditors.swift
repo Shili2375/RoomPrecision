@@ -46,12 +46,15 @@ enum FieldLabels {
 struct CaptureSettings: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var photos: Bool
+    @Binding var weightedFusion: Bool
     let begin: (DepthCalibration?) -> Void
     @AppStorage("field.calibration.enabled") private var enabled = false
     @AppStorage("calMeasuredNear") private var nearObserved = ""
     @AppStorage("calReferenceNear") private var nearReference = ""
     @AppStorage("calMeasuredFar") private var farObserved = ""
     @AppStorage("calReferenceFar") private var farReference = ""
+    @AppStorage("field.calibration.instrument") private var instrument = ""
+    @AppStorage("field.calibration.date") private var recordedAt = ""
     @State private var error: String?
 
     var body: some View {
@@ -59,6 +62,7 @@ struct CaptureSettings: View {
             Form {
                 Section("同会话采集") {
                     Toggle("自动拍照并允许高清补拍", isOn: $photos)
+                    Toggle("按距离、视角和运动加权融合", isOn: $weightedFusion)
                     Text("深度、置信图和相机位姿持续保存在本机。房间结构使用设备支持的识别能力。").font(.caption)
                 }
                 Section("双点深度标定") {
@@ -68,6 +72,8 @@ struct CaptureSettings: View {
                         number("近端独立测距 mm", $nearReference)
                         number("远端中心原始深度 mm", $farObserved)
                         number("远端独立测距 mm", $farReference)
+                        TextField("量具型号或编号", text: $instrument)
+                        TextField("标定日期（YYYY-MM-DD）", text: $recordedAt)
                         Text("关闭标定并使用平整目标记录中心原始读数。独立验证请使用额外的留出测量。").font(.caption)
                     }
                 }
@@ -91,7 +97,8 @@ struct CaptureSettings: View {
         do {
             guard let a = Double(nearObserved), let b = Double(nearReference),
                   let c = Double(farObserved), let d = Double(farReference) else { throw RoomError.invalid("请输入四项标定数据") }
-            begin(try DepthCalibration(measuredNearM: a/1000, referenceNearM: b/1000, measuredFarM: c/1000, referenceFarM: d/1000))
+            begin(try DepthCalibration(measuredNearM: a/1000, referenceNearM: b/1000, measuredFarM: c/1000, referenceFarM: d/1000,
+                                       instrument: instrument.isEmpty ? nil : instrument, recordedAt: recordedAt.isEmpty ? nil : recordedAt))
         } catch { self.error = error.localizedDescription }
     }
 }

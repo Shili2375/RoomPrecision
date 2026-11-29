@@ -1,6 +1,24 @@
 import Foundation
 
 public extension FieldStore {
+    func axisConstraints(_ project: FieldProject) -> [MeasuredSegment] {
+        let byId = Dictionary(uniqueKeysWithValues: project.anchors.map { ($0.id, $0) })
+        return project.measurements.compactMap { record in
+            guard record.kind == .axisDistance, record.source == "manual_measured",
+                  record.role != .observation, record.state == "recorded",
+                  let value = record.valueMM, let sigma = record.uncertaintyMM, let axis = record.axis,
+                  record.anchorIds.count == 2,
+                  let a = byId[record.anchorIds[0]], let b = byId[record.anchorIds[1]],
+                  a.state == "bound", b.state == "bound", let id = UUID(uuidString: record.id) else { return nil }
+            let label = project.marks.first(where: { $0.anchorIds == record.anchorIds })?.name ?? record.id
+            var segment = MeasuredSegment(name: label, a: a.worldM, b: b.worldM, axis: axis,
+                                          referenceMM: value, sigmaMM: sigma,
+                                          role: record.role == .calibration ? .calibration : .validation)
+            segment.id = id
+            return segment
+        }
+    }
+
     func latestCheckpoint(project: String, submap: String, named name: String) throws -> URL? {
         let base = try projectURL(project, "capture/submaps/\(submap)")
         return try FieldJournal.records(in: base, section: "mesh_chunks").reversed()
@@ -140,11 +158,12 @@ public extension FieldStore {
         let anchors = project.anchors.map { a in
             var item = a
             if summary { item.evidenceRefs = []; item.frameId = nil }
+            else if !includePhotos { item.evidenceRefs.removeAll { $0.hasSuffix(".jpg") || $0.hasPrefix("capture/legacy/") } }
             return item
         }
         let designs = summary ? project.designs.map {
             FieldDesignRedacted($0)
-        } : project.designs.map { FieldDesignRedacted($0, includePrivateFields: true) }
+        } : project.designs.map { FieldDesignRedacted($0, includePrivateFields: true, includePhotos: includePhotos) }
         try present(anchors, path: "annotations/spatial_points.json", role: "anchors", reason: "无空间标注")
         try present(designs, path: "annotations/design_requests.json", role: "design", reason: "无设计指令")
         let referenceMeasurements = project.measurements.map { record in
@@ -171,24 +190,32 @@ public extension FieldStore {
             // The local project snapshot contains notes, but photos and attachments
             // are optional and referenced as missing when excluded.
             var snapshot = project
+            snapshot.anchors = anchors
             if !includePhotos {
                 for i in snapshot.marks.indices { snapshot.marks[i].attachmentPaths = [] }
+                for i in snapshot.designs.indices {
+                    snapshot.designs[i].evidenceRefs.removeAll { $0.hasSuffix(".jpg") || $0.hasPrefix("capture/legacy/") }
+                }
             }
             try record(snapshot, path: "field/project.json", role: "project_snapshot")
             let projectDirectory = try directory(project.id)
             let paths = try payloadFiles(in: projectDirectory)
+            let referencedAttachments = Set(snapshot.marks.flatMap(\.attachmentPaths))
             var frameLines: [FieldFrame] = []
             for (path, url) in paths {
                 if path.hasSuffix("/frame.json") {
                     var frame = try Self.readJSON(FieldFrame.self, from: url)
                     if !includePhotos {
                         frame.photo = nil
+                        frame.imageKind = nil
                         try record(frame, path: path, role: "camera_frame")
                     } else {
                         sources.append(.init(path, url, "application/json", "camera_frame"))
                     }
                     frameLines.append(frame)
-                } else if !includePhotos && (path.hasSuffix(".jpg") || path.hasPrefix("annotations/attachments/") ||
+                } else if path.hasPrefix("annotations/attachments/") && !referencedAttachments.contains(path) {
+                    continue
+                } else if !includePhotos && (path.hasSuffix(".jpg") ||
                            path.hasPrefix("capture/legacy/")) {
                     continue
                 } else {
@@ -232,12 +259,13 @@ public extension FieldStore {
         let sourcesByKind = Set(project.measurements.map(\.source) +
             (project.mainSubmap == nil ? ["algorithm_fitted"] : ["sensor_observed"]) +
             (project.designs.isEmpty ? [] : ["user_design"]))
-        let manifest = RPPackageManifest(kind: summary ? "summary" : "scan", projectId: project.id,
+        var manifest = RPPackageManifest(kind: summary ? "summary" : "scan", projectId: project.id,
                                          captureRevision: project.revision,
                                          createdAt: summary ? String(project.createdAt.prefix(10)) + "T00:00:00Z" : project.createdAt,
                                          appVersion: appVersion, device: summary ? "redacted" : project.device,
                                          os: summary ? "redacted" : project.os, worldFromCapture: project.worldFromCapture,
                                          missing: missing, sources: sourcesByKind.sorted())
+        if let external = project.externalSource { manifest.attach(external) }
         return try RPContainer.write(manifest, sources: sources, to: output)
     }
 
@@ -249,7 +277,8 @@ public extension FieldStore {
         let (manifest, _) = try RPContainer.inspect(url, extractTo: stage)
         guard manifest.kind == "scan" else { throw RoomError.invalid("只能打开完整采集工程包") }
         let snapshot = stage.appendingPathComponent("field/project.json")
-        let project = try Self.readJSON(FieldProject.self, from: snapshot)
+        var project = try Self.readJSON(FieldProject.self, from: snapshot)
+        project.externalSource = manifest.externalSource
         try project.validate()
         guard project.id == manifest.projectId, project.revision == manifest.captureRevision,
               project.worldFromCapture == manifest.coordinates.worldFromCapture else {
@@ -263,7 +292,7 @@ public extension FieldStore {
         }
         let final = try directory(project.id)
         guard !fm.fileExists(atPath: final.path) else { throw RoomError.invalid("同一项目已在本机，现有数据未被覆盖") }
-        try fm.moveItem(at: snapshot, to: stage.appendingPathComponent("project.json"))
+        try Self.writeJSON(project, to: stage.appendingPathComponent("project.json"))
         try fm.moveItem(at: stage, to: final)
         return project
     }
@@ -347,10 +376,12 @@ private struct RegistryRow: Encodable {
 private struct FieldDesignRedacted: Encodable {
     let design: FieldDesign
     let includePrivateFields: Bool
+    let includePhotos: Bool
 
-    init(_ design: FieldDesign, includePrivateFields: Bool = false) {
+    init(_ design: FieldDesign, includePrivateFields: Bool = false, includePhotos: Bool = false) {
         self.design = design
         self.includePrivateFields = includePrivateFields
+        self.includePhotos = includePhotos
     }
 
     private enum Keys: String, CodingKey {
@@ -369,7 +400,8 @@ private struct FieldDesignRedacted: Encodable {
         try c.encodeIfPresent(design.toleranceMM, forKey: .toleranceMM)
         if includePrivateFields {
             try c.encode(design.originalNote, forKey: .originalNote)
-            try c.encode(design.evidenceRefs, forKey: .evidenceRefs)
+            let evidence = includePhotos ? design.evidenceRefs : design.evidenceRefs.filter { !$0.hasSuffix(".jpg") }
+            try c.encode(evidence, forKey: .evidenceRefs)
         }
         try c.encode(design.required, forKey: .required)
         try c.encode(design.state, forKey: .state)

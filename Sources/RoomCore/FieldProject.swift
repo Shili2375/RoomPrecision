@@ -174,7 +174,7 @@ public struct FieldDesign: Identifiable, Codable, Sendable {
     public let offsets: [Offset]
     public let toleranceMM: Double?
     public let originalNote: String
-    public let evidenceRefs: [String]
+    public var evidenceRefs: [String]
     public let required: Bool
     public var state: String
 
@@ -213,6 +213,7 @@ public struct FieldProject: Identifiable, Codable, Sendable {
     public var revision = 0
     public var geometryRevision = 0
     public var worldFromCapture: [Double]?
+    public var externalSource: RPPackageManifest.ExternalSource?
     public var mainSubmap: String?
     public var geometryPath: String?
     public var cloudPath: String?

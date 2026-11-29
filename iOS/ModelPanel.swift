@@ -91,6 +91,7 @@ struct ModelViewport:UIViewRepresentable {
     var showSurface=true
     var topDown = false
     var markerLines: [[Point]] = []
+    var gapPoints: [Point] = []
     var onSurfacePick: ((Point, Point?) -> Void)? = nil
     func makeCoordinator()->Coordinator {Coordinator(self)}
     func makeUIView(context:Context)->SCNView {
@@ -159,12 +160,14 @@ struct ModelViewport:UIViewRepresentable {
         }
         context.coordinator.updateMarkers(view,markers:markers)
         context.coordinator.updateLines(view, lines: markerLines)
+        context.coordinator.updateGaps(view, gaps: gapPoints)
         return view
     }
     func updateUIView(_ uiView:SCNView,context:Context){
         context.coordinator.parent=self
         context.coordinator.updateMarkers(uiView,markers:markers)
         context.coordinator.updateLines(uiView, lines: markerLines)
+        context.coordinator.updateGaps(uiView, gaps: gapPoints)
     }
     final class Coordinator:NSObject {
         var parent:ModelViewport
@@ -172,6 +175,8 @@ struct ModelViewport:UIViewRepresentable {
         var lastMarkers:[Point]=[]
         var lineNodes: [SCNNode] = []
         var lastLineCoordinates: [[[Double]]] = []
+        var lastGapCoordinates: [[Double]] = []
+        var gapNode: SCNNode?
         init(_ parent:ModelViewport){self.parent=parent}
         @objc func pick(_ g:UITapGestureRecognizer){
             guard let view=g.view as? SCNView else{return}
@@ -213,6 +218,30 @@ struct ModelViewport:UIViewRepresentable {
                 root.addChildNode(node)
                 lineNodes.append(node)
             }
+        }
+        func updateGaps(_ view: SCNView, gaps: [Point]) {
+            let coordinates = gaps.map(\.components)
+            guard coordinates != lastGapCoordinates else { return }
+            lastGapCoordinates = coordinates
+            gapNode?.removeFromParentNode()
+            gapNode = nil
+            guard !gaps.isEmpty, let root = view.scene?.rootNode else { return }
+            let points = gaps.map { SCNVector3(Float($0.x), Float($0.y), Float($0.z)) }
+            let ids = gaps.indices.map { UInt32($0) }
+            let element = SCNGeometryElement(data: ids.withUnsafeBufferPointer { Data(buffer: $0) },
+                                             primitiveType: .point, primitiveCount: gaps.count, bytesPerIndex: 4)
+            element.minimumPointScreenSpaceRadius = 3
+            element.maximumPointScreenSpaceRadius = 6
+            element.pointSize = 0.025
+            let model = SCNGeometry(sources: [SCNGeometrySource(vertices: points)], elements: [element])
+            let material = SCNMaterial()
+            material.diffuse.contents = UIColor.systemOrange
+            material.lightingModel = .constant
+            model.materials = [material]
+            let node = SCNNode(geometry: model)
+            node.categoryBitMask = 2
+            root.addChildNode(node)
+            gapNode = node
         }
         func updateMarkers(_ view:SCNView,markers:[Point]){
             if markers.count==lastMarkers.count && zip(markers,lastMarkers).allSatisfy({$0.0.x==$0.1.x && $0.0.y==$0.1.y && $0.0.z==$0.1.z}){return}

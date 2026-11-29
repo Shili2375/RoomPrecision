@@ -2,14 +2,27 @@ import Foundation
 
 /// Two-point device depth correction. References must be measured along the optical axis.
 public struct DepthCalibration: Codable, Sendable {
+    public struct Reference: Codable, Sendable {
+        public let observedNearM: Double
+        public let measuredNearM: Double
+        public let observedFarM: Double
+        public let measuredFarM: Double
+        public let instrument: String?
+        public let recordedAt: String?
+    }
     public let scale: Double
     public let offsetM: Double
-    public init(measuredNearM:Double, referenceNearM:Double, measuredFarM:Double, referenceFarM:Double) throws {
+    public let reference: Reference?
+    public init(measuredNearM:Double, referenceNearM:Double, measuredFarM:Double, referenceFarM:Double,
+                instrument: String? = nil, recordedAt: String? = nil) throws {
         let a=[measuredNearM,referenceNearM,measuredFarM,referenceFarM]
         guard a.allSatisfy({$0.isFinite && $0>=0.25 && $0<=4}), measuredFarM-measuredNearM>=0.5, referenceFarM-referenceNearM>=0.5 else {throw RoomError.invalid("标定需两个相距至少 0.5 m 的有效距离（0.25–4 m）")}
         let s=(referenceFarM-referenceNearM)/(measuredFarM-measuredNearM), b=referenceNearM-s*measuredNearM
         guard (0.9...1.1).contains(s),abs(b)<=0.10 else {throw RoomError.invalid("标定偏差过大，请复核参考值")}
         scale=s;offsetM=b
+        reference = Reference(observedNearM: measuredNearM, measuredNearM: referenceNearM,
+                              observedFarM: measuredFarM, measuredFarM: referenceFarM,
+                              instrument: instrument, recordedAt: recordedAt)
     }
     public func corrected(_ raw:Double)->Double {scale*raw+offsetM}
 }

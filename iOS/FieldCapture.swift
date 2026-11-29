@@ -24,9 +24,10 @@ struct FieldCaptureView: View {
     @State private var stable = true
     let finish: (FieldCaptureResult) -> Void
 
-    init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool,
+    init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool, weightedFusion: Bool,
          finish: @escaping (FieldCaptureResult) -> Void) {
-        _engine = StateObject(wrappedValue: FieldCaptureEngine(store: store, project: project, calibration: calibration, photos: photos))
+        _engine = StateObject(wrappedValue: FieldCaptureEngine(store: store, project: project, calibration: calibration,
+                                                            photos: photos, weightedFusion: weightedFusion))
         self.finish = finish
     }
 
@@ -126,6 +127,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     private let project: FieldProject
     private let calibration: DepthCalibration?
     private let photos: Bool
+    private let weightedFusion: Bool
     private let ingress = DispatchQueue(label: "roomprecision.capture.callback", qos: .userInitiated)
     private let writer = DispatchQueue(label: "roomprecision.capture.writer", qos: .userInitiated)
     private let slot = DispatchSemaphore(value: 1)
@@ -148,6 +150,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     private var lastPoseAt = -Double.infinity
     private var initialPose: simd_float4x4?
     private var lastPose: simd_float4x4?
+    private var motionTime: Double?
     private var pendingAnchors: [FieldAnchor] = []
     private var ended = false
     private var writeFailure: String?
@@ -158,11 +161,12 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     private var triedRelocalization = false
     private var shotPending = false
 
-    init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool) {
+    init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool, weightedFusion: Bool) {
         self.store = store
         self.project = project
         self.calibration = calibration
         self.photos = photos
+        self.weightedFusion = weightedFusion
     }
 
     func start(_ session: ARSession) {
@@ -184,6 +188,8 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         writer.async { [self] in
             do {
                 journal = try FieldJournal(store: store, project: project.id, calibration: calibration)
+                journal?.submap.fusionMode = weightedFusion ? "incidence_range_motion" : "uniform"
+                try journal?.writeStatus()
                 var prior: ARWorldMap?
                 if let id = project.mainSubmap {
                     let url = try store.projectURL(project.id, "capture/submaps/\(id)/world-map.bin")
@@ -316,7 +322,9 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
             return
         }
         if initialPose == nil { initialPose = frame.camera.transform }
+        let motion = frameMotion(frame)
         lastPose = frame.camera.transform
+        motionTime = frame.timestamp
         let observation = Projector(frame: frame, depthWidth: depth.width, depthHeight: depth.height)
         let step = thermal == .serious ? 5 : 3
         let calibration = self.calibration
@@ -325,7 +333,13 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
                 guard let d = depth.sample(x, y, edgeFilter: true) else { continue }
                 let corrected = calibration?.corrected(Double(d)) ?? Double(d)
                 guard (0.25...4).contains(corrected) else { continue }
-                fusion.add(observation.unproject(x, y, z: corrected))
+                var weight = 1.0
+                if weightedFusion {
+                    guard let incidence = observation.incidence(x, y, center: d, depth: depth),
+                          let quality = CaptureQuality.fusionWeight(depthM: corrected, incidenceCosine: incidence, motion: motion) else { continue }
+                    weight = quality
+                }
+                fusion.add(observation.unproject(x, y, z: corrected), weight: weight)
             }
         }
         let rawPatch = depth.patch(depth.width/2, depth.height/2).map { Double($0.z) * 1000 }.sorted()
@@ -336,10 +350,14 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
             simd_dot(pose.columns.2, $0.pose.columns.2) < 0.98 } ?? true
         let recordDepth = dt >= (thermal == .serious ? 2.5 : 0.75) && (moved || dt >= 4)
         if recordDepth {
-            let photo = photos && thermal != .serious && isUsableImage(frame.capturedImage)
-                ? jpeg(frame, dimension: 2600) : nil
+            let image = photos && thermal != .serious ? imageQuality(frame.capturedImage) : nil
+            let decision = CaptureQuality.photoDecision(enabled: photos, thermalPaused: thermal == .serious, motion: motion, image: image)
+            let photo = decision == "eligible" ? jpeg(frame, dimension: 2600) : nil
             var metadata = frameRecord(frame, submap: journal.submap.id, jpeg: photo, depth: depth,
                                        kind: photo == nil ? nil : "rgbd_sensor")
+            metadata.motion = motion
+            metadata.imageQuality = image
+            metadata.imageDecision = decision == "eligible" ? (photo == nil ? "codec_error" : "saved") : decision
             let smooth = frame.smoothedSceneDepth.flatMap { smoothedBytes($0.depthMap, width: depth.width, height: depth.height) }
             metadata = try journal.append(metadata, jpeg: photo?.data, depth: depth.depthBytes(), confidence: depth.confidenceBytes(),
                                           smoothed: smooth)
@@ -347,7 +365,9 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
             lastPhoto = (frame.timestamp, pose)
             lastPoseAt = frame.timestamp
         } else if frame.timestamp-lastPoseAt >= 0.5 {
-            _ = try journal.append(frameRecord(frame, submap: journal.submap.id, jpeg: nil, depth: nil, kind: nil))
+            var poseOnly = frameRecord(frame, submap: journal.submap.id, jpeg: nil, depth: nil, kind: nil)
+            poseOnly.motion = motion
+            _ = try journal.append(poseOnly)
             lastPoseAt = frame.timestamp
         }
         if sample != nil { try samplePoint(frame, depth: depth, projector: observation, journal: journal) }
@@ -582,23 +602,38 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
                           imageKind: kind)
     }
 
-    private func isUsableImage(_ image: CVPixelBuffer) -> Bool {
+    private func frameMotion(_ frame: ARFrame) -> CaptureQuality.Motion? {
+        guard let prior = lastPose, let motionTime else { return nil }
+        let dt = frame.timestamp-motionTime
+        guard dt > 0, dt <= 1 else { return nil }
+        let next = frame.camera.transform
+        let speed = Double(simd_length(prior.columns.3-next.columns.3))/dt
+        let trace = Double(simd_dot(prior.columns.0, next.columns.0) + simd_dot(prior.columns.1, next.columns.1) +
+                           simd_dot(prior.columns.2, next.columns.2))
+        let angle = acos(min(1, max(-1, (trace-1)/2))) * 180 / .pi
+        return CaptureQuality.Motion(speedMPS: speed, angularDegreesPerSecond: angle/dt)
+    }
+
+    private func imageQuality(_ image: CVPixelBuffer) -> CaptureQuality.Image? {
         guard [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
-            .contains(CVPixelBufferGetPixelFormatType(image)), CVPixelBufferGetPlaneCount(image) > 0 else { return true }
-        guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return false }
+            .contains(CVPixelBufferGetPixelFormatType(image)), CVPixelBufferGetPlaneCount(image) > 0 else { return nil }
+        guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
-        guard let bytes = CVPixelBufferGetBaseAddressOfPlane(image, 0)?.assumingMemoryBound(to: UInt8.self) else { return false }
+        guard let bytes = CVPixelBufferGetBaseAddressOfPlane(image, 0)?.assumingMemoryBound(to: UInt8.self) else { return nil }
         let width = CVPixelBufferGetWidthOfPlane(image, 0), height = CVPixelBufferGetHeightOfPlane(image, 0)
         let row = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
-        var usable = 0, total = 0
-        for i in 1...9 {
-            for j in 1...9 {
-                let at = (height*i/10)*row + width*j/10
-                if (18...242).contains(bytes[at]) { usable += 1 }
-                total += 1
+        guard width >= 64, height >= 64 else { return nil }
+        var luma: [UInt8] = [], gradients: [Int] = []
+        for i in 1...15 {
+            for j in 1...15 {
+                let at = (height*i/16)*row + width*j/16
+                let value = bytes[at]
+                luma.append(value)
+                gradients.append(abs(Int(bytes[at+2])-Int(value)))
+                gradients.append(abs(Int(bytes[at+2*row])-Int(value)))
             }
         }
-        return usable*2 >= total
+        return CaptureQuality.Image(samples: luma, neighborDifferences: gradients)
     }
 
     private func smoothedBytes(_ buffer: CVPixelBuffer, width: Int, height: Int) -> Data? {
@@ -632,6 +667,19 @@ private struct Projector {
         let d = Float(z)
         let p = pose * SIMD4((Float(x)-cx)*d/fx, -(Float(y)-cy)*d/fy, -d, 1)
         return Point(Double(p.x), Double(p.y), Double(p.z))
+    }
+
+    func incidence(_ x: Int, _ y: Int, center: Float, depth: DepthAccess) -> Double? {
+        guard let left = depth.sample(x-1, y, edgeFilter: false), let right = depth.sample(x+1, y, edgeFilter: false),
+              let up = depth.sample(x, y-1, edgeFilter: false), let down = depth.sample(x, y+1, edgeFilter: false),
+              [left, right, up, down].allSatisfy({ abs($0-center) <= max(0.02, center*0.025) }) else { return nil }
+        func projected(_ i: Int, _ j: Int, _ z: Float) -> SIMD3<Float> {
+            SIMD3((Float(i)-cx)*z/fx, -(Float(j)-cy)*z/fy, -z)
+        }
+        let normal = simd_cross(projected(x+1, y, right)-projected(x-1, y, left),
+                                projected(x, y+1, down)-projected(x, y-1, up))
+        guard simd_length_squared(normal) > 1e-12 else { return nil }
+        return Double(abs(simd_dot(simd_normalize(normal), simd_normalize(projected(x, y, center)))))
     }
 }
 
