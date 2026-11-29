@@ -330,6 +330,11 @@ struct FieldDesignEditor: View {
     @State private var angleTolerance: String
     @State private var direction: String
     @State private var required: Bool
+    @State private var pitch: String
+    @State private var head: String
+    @State private var material: String
+    @State private var hole: String
+    @State private var destination: [String]
     @State private var failure: String?
 
     init(project: FieldProject, original: FieldDesign?, save: @escaping (FieldDesign) -> Void) {
@@ -351,6 +356,11 @@ struct FieldDesignEditor: View {
         _angleTolerance = State(initialValue: original?.parameters.angleToleranceDeg.map { String($0) } ?? "")
         _direction = State(initialValue: Self.directionLabel(original?.parameters.axisLocal))
         _required = State(initialValue: original?.required ?? true)
+        _pitch = State(initialValue: original?.parameters.threadPitchMM.map { String($0) } ?? "")
+        _head = State(initialValue: original?.parameters.headStyle ?? "")
+        _material = State(initialValue: original?.parameters.material ?? "")
+        _hole = State(initialValue: original?.parameters.holeType ?? "")
+        _destination = State(initialValue: original?.parameters.targetWorldM?.map { String($0*1000) } ?? ["", "", ""])
     }
 
     private static let axes: [(String, [Double])] =
@@ -381,7 +391,30 @@ struct FieldDesignEditor: View {
                     TextField("安装、移动、替换或加工备注", text: $note, axis: .vertical).lineLimit(2...6)
                     Toggle("最终成果强制验收", isOn: $required)
                 }
-                Section("规格及基准") {
+                if operation == .move {
+                    Section("目标中心世界坐标（mm）") {
+                        ForEach(0..<3, id: \.self) { axis in
+                            TextField(["X", "Y", "Z"][axis], text: $destination[axis]).keyboardType(.numbersAndPunctuation)
+                        }
+                        TextField("位置公差 mm", text: $tolerance).keyboardType(.decimalPad)
+                    }
+                }
+                if operation == .addFastener || operation == .drill || operation == .add || operation == .replace {
+                    configuration
+                }
+                if let failure { Text(failure).foregroundStyle(.red) }
+            }
+            .navigationTitle("设计指令")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("保存") { commit() } }
+            }
+        }
+    }
+
+    private var configuration: some View {
+        Section("规格及基准") {
                     TextField("规格，例如 M4", text: $designation)
                     TextField("数量", text: $quantity).keyboardType(.numberPad)
                     TextField("长度 mm", text: $length).keyboardType(.decimalPad)
@@ -400,16 +433,13 @@ struct FieldDesignEditor: View {
                         Toggle("本项仅验收安装包络", isOn: $diameterOnly)
                         Text("安装包络验收覆盖名义直径、长度、位置、方向和数量。螺纹、头型及加工要求需要另行验收。")
                             .font(.caption)
+                        DisclosureGroup("制造参数") {
+                            TextField("螺距 mm", text: $pitch).keyboardType(.decimalPad)
+                            TextField("头型", text: $head)
+                            TextField("材料", text: $material)
+                            TextField("孔型", text: $hole)
+                        }
                     }
-                }
-                if let failure { Text(failure).foregroundStyle(.red) }
-            }
-            .navigationTitle("设计指令")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("保存") { commit() } }
-            }
         }
     }
 
@@ -444,17 +474,31 @@ struct FieldDesignEditor: View {
             let features = project.features.filter { names.contains($0.id) && $0.objectId == object && $0.state == "confirmed" }
             let value = try positive(length)
             let t = try positive(tolerance), angle = try positive(angleTolerance)
-            let confirmed = operation == .addFastener && diameterOnly && designation.uppercased() == "M4" &&
+            var position: [Double]?
+            if operation == .move && destination.contains(where: { !$0.isEmpty }) {
+                let parsed = destination.compactMap(Double.init)
+                guard parsed.count == 3, parsed.allSatisfy(\.isFinite) else { throw RoomError.invalid("请给出完整目标中心 X/Y/Z") }
+                position = parsed.map { $0/1000 }
+            }
+            let thread = try positive(pitch)
+            let manufacturing = thread != nil || [head, material, hole].contains { !$0.isEmpty }
+            let fastenerConfirmed = operation == .addFastener && diameterOnly && !manufacturing && designation.uppercased() == "M4" &&
                 parent?.state == "bound" && parent?.objectId == object && value != nil && quantityValue != nil &&
                 t != nil && angle != nil && axis != nil && offsets.count == 2 &&
                 features.count == 3 && Set(features.map(\.axis)).count == 3
+            let subject = project.objects.first { $0.id == object }
+            let objectConfirmed = subject?.confirmed == true &&
+                (operation == .remove || operation == .move && position != nil && t != nil)
             let params = FieldDesign.Parameters(designation: designation.isEmpty ? nil : designation.uppercased(),
-                geometryScope: diameterOnly ? "installation_envelope" : nil, lengthMM: value,
-                axisLocal: axis, baseFeatureId: adoption.isEmpty ? nil : adoption, angleToleranceDeg: angle)
+                geometryScope: diameterOnly && !manufacturing ? "installation_envelope" : nil, lengthMM: value,
+                axisLocal: axis, baseFeatureId: adoption.isEmpty ? nil : adoption, angleToleranceDeg: angle,
+                threadPitchMM: thread, headStyle: head.isEmpty ? nil : head, material: material.isEmpty ? nil : material,
+                holeType: hole.isEmpty ? nil : hole, targetWorldM: position)
             var d = FieldDesign(operation: operation, objectId: object.isEmpty ? nil : object,
                                 anchorId: anchor.isEmpty ? nil : anchor, quantity: quantityValue,
                                 parameters: params, offsets: offsets, toleranceMM: t,
-                                originalNote: note, evidenceRefs: parent?.evidenceRefs ?? [], required: required, confirmed: confirmed)
+                                originalNote: note, evidenceRefs: parent?.evidenceRefs ?? [], required: required,
+                                confirmed: fastenerConfirmed || objectConfirmed)
             if let original { d.id = original.id }
             save(d)
         } catch { failure = error.localizedDescription }

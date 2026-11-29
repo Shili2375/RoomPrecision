@@ -9,3 +9,9 @@ DerivedData/
 __pycache__/
 
 artifacts/
+*.ipa
+*.rpscan
+*.rpresult
+*.rptwin
+*.p12
+*.mobileprovision

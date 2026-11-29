@@ -7,7 +7,7 @@ from uuid import UUID, uuid5
 import numpy as np
 from jsonschema import Draft202012Validator
 
-from rp_contract import fastener_spec, number
+from rp_contract import fastener_spec, number, object_operation
 from rp_package import json_bytes, read_json, require
 from rp_geometry import AXES
 
@@ -93,14 +93,41 @@ def build_geometries(plan, inputs):
             faces = [face[::-1] for face in faces]
         scene.append((identifier, vertices, faces, None))
         by_id[identifier] = vertices
-    designed, warnings = scene[:], []
+    warnings = []
+    edits = {}
     for rid in plan["requirementIds"]:
         request = inputs.requirements[rid]
+        if request.get("operation") not in ("move", "remove"):
+            continue
+        try:
+            subject, center, _ = object_operation(request, inputs)
+            if subject in edits:
+                raise LookupError("multiple requested scene edits affect the same object")
+            if subject not in by_id:
+                raise LookupError("design object is absent from the as-built model")
+            edits[subject] = center
+        except LookupError as error:
+            warnings.append({"id": rid, "reason": str(error)})
+    designed = []
+    target_objects = {}
+    for identifier, vertices, faces, requirement in scene:
+        if identifier in edits:
+            target = edits[identifier]
+            if target is None:
+                continue
+            center = (vertices.min(axis=0)+vertices.max(axis=0))/2
+            vertices = vertices + target - center
+        target_objects[identifier] = vertices
+        designed.append((identifier, vertices, faces, requirement))
+    for rid in plan["requirementIds"]:
+        request = inputs.requirements[rid]
+        if request.get("operation") in ("move", "remove"):
+            continue
         try:
             axis, _, installation, guides, params = fastener_spec(request, inputs)
             if request["quantity"] != 1:
                 raise LookupError("each fastener needs its own distinct reference offsets")
-            parent = by_id.get(request["objectId"])
+            parent = target_objects.get(request["objectId"])
             if parent is None:
                 raise LookupError("mounting object is absent")
             low, high = parent.min(axis=0), parent.max(axis=0)
@@ -115,6 +142,7 @@ def build_geometries(plan, inputs):
             designed.append((str(uuid5(UUID(rid), "fastener-0")), vertices, faces, rid))
         except LookupError as error:
             warnings.append({"id": rid, "reason": str(error)})
+    require(bool(designed), "designed scene is empty")
     return scene, designed, warnings
 
 

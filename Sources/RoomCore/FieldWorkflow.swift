@@ -274,7 +274,7 @@ public extension FieldStore {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let stage = root.appendingPathComponent(".import-" + RPContainer.newID())
         defer { try? fm.removeItem(at: stage) }
-        let (manifest, _) = try RPContainer.inspect(url, extractTo: stage)
+        let (manifest, fingerprint) = try RPContainer.inspect(url, extractTo: stage)
         guard manifest.kind == "scan" else { throw RoomError.invalid("只能打开完整采集工程包") }
         let snapshot = stage.appendingPathComponent("field/project.json")
         var project = try Self.readJSON(FieldProject.self, from: snapshot)
@@ -293,6 +293,8 @@ public extension FieldStore {
         let final = try directory(project.id)
         guard !fm.fileExists(atPath: final.path) else { throw RoomError.invalid("同一项目已在本机，现有数据未被覆盖") }
         try Self.writeJSON(project, to: stage.appendingPathComponent("project.json"))
+        try Self.writeJSON([PackageReference(revision: project.revision, manifestHash: fingerprint)],
+                           to: stage.appendingPathComponent("export-references.json"))
         try fm.moveItem(at: stage, to: final)
         return project
     }

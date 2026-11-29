@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from rp_contract import Inputs, fastener_spec, number
+from rp_contract import Inputs, fastener_spec, number, object_operation
 from rp_geometry import AXES, UnsupportedGeometry, read_fastener_envelope, read_scene
 from rp_package import file_hash, require
 
@@ -72,7 +72,23 @@ def _measurement(m, inputs, geometry):
                 "referenceUncertaintyMM": uncertainty, **evidence}
 
 
-def _check_requirement(request, inputs, designed):
+def _check_requirement(request, inputs, baseline, designed):
+    if request.get("operation") in ("move", "remove"):
+        subject, expected, tolerance = object_operation(request, inputs)
+        if baseline is None:
+            raise LookupError("as-built geometry is unavailable")
+        previous, current = baseline.get(subject), designed.get(subject)
+        require(previous is not None, "object missing from as-built geometry")
+        if expected is None:
+            return current is None, {"scope": "remove", "objectId": subject}
+        require(current is not None, "moved object is missing from designed geometry")
+        require(np.array_equal(previous.triangles, current.triangles) and
+                previous.vertices.shape == current.vertices.shape and
+                np.allclose(previous.vertices-previous.center, current.vertices-current.center, atol=1e-5, rtol=0),
+                "the move changed the object's geometry")
+        offset = float(np.linalg.norm(current.center-expected))*1000
+        ok, evidence = _numeric(0, offset, tolerance)
+        return ok, {"scope": "move", "objectId": subject, "unit": "mm", "worldM": current.center.tolist(), **evidence}
     axis_expected, normal, base, offsets, params = fastener_spec(request, inputs)
     matches = [g for g in designed.values() if g.requirement_id == request["id"]]
     require(len(matches) == request["quantity"],
@@ -144,9 +160,21 @@ def verify(root, manifest, fingerprint, as_built, designed=None, unresolved=()):
             if obj.get("required") is True and obj.get("state") != "confirmed":
                 rows.append(_row(identifier, True, "UNKNOWN", "required object and reference geometry need confirmation"))
     if baseline is not None and target is not None:
-        # v1 supports additions of installation envelopes. Undeclared scene edits
-        # are visible even if none of the changed surfaces has a numeric dimension.
+        editable = set()
+        for request in inputs.requirements.values():
+            if request["operation"] not in ("move", "remove"):
+                continue
+            try:
+                subject, _, _ = object_operation(request, inputs)
+                if subject in editable:
+                    rows.append(_row(request["id"], True, "FAIL", "conflicting move/removal directives for one object"))
+                editable.add(subject)
+            except LookupError:
+                continue
+        # Detect unapproved model changes even where no dimension was recorded.
         for identifier, g in baseline.items():
+            if identifier in editable:
+                continue
             h = target.get(identifier)
             if h is None or not np.array_equal(g.vertices, h.vertices) or not np.array_equal(g.triangles, h.triangles):
                 rows.append(_row(identifier, True, "FAIL", "undeclared change between as-built and designed models"))
@@ -169,7 +197,7 @@ def verify(root, manifest, fingerprint, as_built, designed=None, unresolved=()):
     def requirement(record):
         if target is None:
             raise LookupError("designed geometry is unavailable")
-        return _check_requirement(record, inputs, target)
+        return _check_requirement(record, inputs, baseline, target)
 
     _items(inputs.measurements, measure, rows)
     _items(inputs.requirements, requirement, rows)

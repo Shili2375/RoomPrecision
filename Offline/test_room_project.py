@@ -8,7 +8,7 @@ from room_project import model, summary, verify_model
 from rp_contract import Inputs
 from rp_geometry import read_scene
 from rp_model import build_geometries, read_plan, write_glb
-from rp_package import MAGIC, contents, inspect, json_bytes, load_json, read_json
+from rp_package import MAGIC, contents, inspect, json_bytes, load_json, read_json, write_package
 from synthetic_project import create, ident
 
 
@@ -142,6 +142,31 @@ class ProjectTests(unittest.TestCase):
         plan["manifestHash"] = digest
         self.plan.write_bytes(json_bytes(plan))
         self.assertEqual(model(redacted, self.plan, self.result)["status"], "PASS")
+
+    def test_move_and_remove_observed_objects(self):
+        with contents(self.scan) as (root, manifest, _):
+            design_path = "annotations/design_requests.json"
+            original = read_json(root / design_path)
+            before = read_json(self.plan)
+            for operation in ("move", "remove"):
+                identifier = ident(operation+"_door")
+                request = dict(id=identifier, objectId=ident("door"), operation=operation, required=True,
+                               state="recorded", toleranceMM=0.1,
+                               parameters={"targetWorldM": [2.5, 1.05, 0.1]} if operation == "move" else {})
+                (root / design_path).write_bytes(json_bytes(original+[request]))
+                entries = {e["path"]: (root/e["path"], e["mediaType"], e["role"]) for e in manifest["files"]}
+                scan = self.root / f"{operation}.rpscan"
+                _, fingerprint = write_package(scan, manifest, entries)
+                plan = dict(before, manifestHash=fingerprint, requirementIds=before["requirementIds"]+[identifier])
+                self.plan.write_bytes(json_bytes(plan))
+                report = model(scan, self.plan, self.result)
+                self.assertEqual(report["status"], "PASS", report)
+                with contents(self.result) as (out, _, _):
+                    preview = read_scene(out / "model/designed.glb")
+                    if operation == "remove":
+                        self.assertNotIn(ident("door"), preview)
+                    else:
+                        self.assertAlmostEqual(preview[ident("door")].center[0], 2.5)
 
 
 if __name__ == "__main__":

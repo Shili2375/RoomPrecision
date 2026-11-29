@@ -1,6 +1,7 @@
 """Generate the documented synthetic room, desk and M4 envelope acceptance case."""
 import argparse
 from pathlib import Path
+import struct
 from uuid import NAMESPACE_URL, uuid5
 
 from rp_package import COORDINATES, IDENTITY, json_bytes, write_package
@@ -72,11 +73,34 @@ def create(directory, incomplete=False):
         "measurements/dimensions.json": dims,
         "measurements/validation.json": checks,
     }
+    positions = {"room": ([2.1, 1.35, 1.7], [4.2, 2.7, 3.4], 1),
+                 "desktop": ([1.2, .735, .8], [1.2, .03, .6], 4),
+                 "door": ([3, 1.05, .01], [.85, 2.1, .02], 7)}
+    mobile_objects = []
+    for subject, (center, size, category) in positions.items():
+        mobile_objects.append({"confirmed": True, "required": True, "box": {
+            "id": objects[subject], "name": subject, "classification": category, "measured": True,
+            "provenance": "synthetic geometry fixture", "center": dict(zip("xyz", center)),
+            "size": dict(zip("xyz", size)),
+        }})
+    geometry_path = "geometry/synthetic-preview.ply"
+    graph = dict(schemaVersion=1, id=ident("project"), name="合成验收工程", createdAt="2026-01-01T00:00:00Z",
+                 device="synthetic", os="synthetic", revision=1, geometryRevision=1, worldFromCapture=IDENTITY,
+                 geometryPath=geometry_path, objects=mobile_objects, features=list(features.values()),
+                 anchors=[dict(anchor, referenceFeatureIds=[], evidenceRefs=[], source="synthetic")],
+                 marks=[dict(id=ident("mobile_mark"), name="合成 M4 锚点", anchorIds=[anchor["id"]],
+                             kind="point", note="自动化几何样例", attachmentPaths=[])],
+                 measurements=[dict(m, anchorIds=[], target="as_built") for m in dims+checks],
+                 designs=[dict(design, evidenceRefs=[])], review={"checks": {}, "reviewer": ""})
+    payloads["field/project.json"] = graph
     files = {}
     for path, value in payloads.items():
         local = directory / Path(path).name
         local.write_bytes(json_bytes(value))
         files[path] = (local, "application/json", "survey")
+    preview = directory / "synthetic-preview.ply"
+    write_mobile_preview(preview, positions)
+    files[geometry_path] = (preview, "application/octet-stream", "synthetic_preview")
     scan, plan = directory / "synthetic.rpscan", directory / "model_plan.json"
     meta = dict(schemaVersion=1, projectId=ident("project"), kind="scan", captureRevision=1,
                 createdAt="2026-01-01T00:00:00Z", appVersion="0.5.0", device="synthetic", os="synthetic",
@@ -97,6 +121,28 @@ def create(directory, incomplete=False):
         requirementIds=[design["id"]], unknowns=[],
     )))
     return scan, plan
+
+
+def write_mobile_preview(path, positions):
+    vertices, faces = [], []
+    template = [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1),
+                (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]
+    from rp_model import BOX_TRIANGLES
+    for name, (center, size, category) in positions.items():
+        base = len(vertices)
+        vertices.extend(tuple(c+s*f/2 for c, s, f in zip(center, size, point)) for point in template)
+        for i, triangle in enumerate(BOX_TRIANGLES):
+            tag = 3 if name == "room" and i in (6, 7) else 2 if name == "room" and i in (4, 5) else category
+            faces.append(tuple(base+v for v in triangle) + (tag,))
+    with path.open("wb") as handle:
+        handle.write((f"ply\nformat binary_little_endian 1.0\ncomment synthetic geometry\n"
+                      f"element vertex {len(vertices)}\nproperty float x\nproperty float y\nproperty float z\n"
+                      f"element face {len(faces)}\nproperty list uchar uint vertex_indices\n"
+                      "property uchar classification\nend_header\n").encode("ascii"))
+        for v in vertices:
+            handle.write(struct.pack("<3f", *v))
+        for f in faces:
+            handle.write(struct.pack("<B3IB", 3, *f))
 
 
 if __name__ == "__main__":

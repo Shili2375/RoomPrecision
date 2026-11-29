@@ -19,6 +19,18 @@ public struct FieldPlane: Codable, Sendable {
     public let sampleCount: Int
     public let p95ResidualMM: Double
 
+    public init?(origin: Point, surfaceNormal: Point) {
+        guard origin.finite, let normalized = surfaceNormal.unit else { return nil }
+        self.init(origin: origin, normal: normalized, sampleCount: 1, p95ResidualMM: 0)
+    }
+
+    init(origin: Point, normal: Point, sampleCount: Int, p95ResidualMM: Double) {
+        self.origin = origin
+        self.normal = normal
+        self.sampleCount = sampleCount
+        self.p95ResidualMM = p95ResidualMM
+    }
+
     public func intersection(rayOrigin: Point, direction: Point) -> Point? {
         let denominator = normal.dot(direction)
         guard abs(denominator) > 0.12 else { return nil }

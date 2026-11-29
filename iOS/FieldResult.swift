@@ -7,16 +7,11 @@ struct FieldModelResult: Identifiable, Sendable {
     let baseline: SurfaceModel
     let designed: SurfaceModel
 
-    private struct ExportRef: Codable {
-        let revision: Int
-        let manifestHash: String
-    }
-
     static func recordExport(_ hash: String, project: FieldProject, store: FieldStore) throws {
         let file = try store.projectURL(project.id, "export-references.json")
-        let values = (try? FieldStore.readJSON([ExportRef].self, from: file)) ?? []
+        let values = (try? FieldStore.readJSON([FieldStore.PackageReference].self, from: file)) ?? []
         let current = values.filter { $0.revision == project.revision && $0.manifestHash != hash }
-        try FieldStore.writeJSON(Array(current.suffix(15)) + [ExportRef(revision: project.revision, manifestHash: hash)], to: file)
+        try FieldStore.writeJSON(Array(current.suffix(15)) + [.init(revision: project.revision, manifestHash: hash)], to: file)
     }
 
     static func load(_ url: URL, project: FieldProject, store: FieldStore) throws -> FieldModelResult {
@@ -63,7 +58,7 @@ struct FieldModelResult: Identifiable, Sendable {
     private static func open(_ path: URL, fingerprint: String, manifest: RPPackageManifest,
                              project: FieldProject, store: FieldStore) throws -> FieldModelResult {
         let log = try store.projectURL(project.id, "export-references.json")
-        let exports = (try? FieldStore.readJSON([ExportRef].self, from: log)) ?? []
+        let exports = (try? FieldStore.readJSON([FieldStore.PackageReference].self, from: log)) ?? []
         let sourceIsKnown = exports.contains { $0.revision == project.revision && $0.manifestHash == manifest.inputManifestHash }
         guard manifest.kind == "result", manifest.projectId == project.id, manifest.captureRevision == project.revision,
               manifest.coordinates.worldFromCapture == project.worldFromCapture, sourceIsKnown else {
@@ -82,6 +77,7 @@ struct FieldResultScreen: View {
     @Environment(\.dismiss) private var dismiss
     let result: FieldModelResult
     @State private var design = false
+    @State private var mode: ModelMode = .wire
 
     var body: some View {
         NavigationStack {
@@ -95,9 +91,12 @@ struct FieldResultScreen: View {
                         Text("现状").tag(false)
                         Text("设计").tag(true)
                     }.pickerStyle(.segmented)
+                    Picker("渲染", selection: $mode) {
+                        ForEach(ModelMode.allCases) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented)
                     let model = design ? result.designed : result.baseline
-                    ModelViewport(model: model, mode: .surface, hideCeiling: false)
-                        .id(model.id).frame(height: 340).clipShape(RoundedRectangle(cornerRadius: 16))
+                    ModelViewport(model: model, mode: mode, hideCeiling: false)
+                        .id("\(model.id)-\(mode.rawValue)").frame(height: 340).clipShape(RoundedRectangle(cornerRadius: 16))
                     ForEach(Array(result.report.checks.enumerated()), id: \.offset) { _, item in
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(item.status) · \(item.required ? "强制" : "可选") · \(item.id)")

@@ -140,6 +140,8 @@ def observations(frames, mode):
     priors = [f["pose"] for f in frames]
     edges = []
     counts = {"visual": 0, "geometric": 0, "joint": 0, "loop": 0, "pairs": 0}
+    if mode == "prior":
+        return priors, edges, counts
     surface = [surface_samples(f) for f in frames] if mode in ("geometry", "joint") else []
     trees = [cKDTree(points) if len(points) else None for points, _ in surface]
     for j, b in enumerate(frames):
@@ -222,6 +224,7 @@ def main():
     write_ply(args.output / "refined.ply", cloud(frames, poses))
     np.save(args.output / "camera-to-world.npy", np.asarray(poses), allow_pickle=False)
     report.update(source, frames=len(frames), nonAdjacentEdges=counts["loop"], mode=args.mode, edgeCounts=counts,
+                  visualEdges=counts["visual"], geometricEdges=counts["geometric"],
                   warning="Pose residuals are not absolute survey accuracy; compare independently measured dimensions.")
     text = json.dumps(report, indent=2)
     (args.output / "visual-report.json").write_text(text, encoding="utf-8")

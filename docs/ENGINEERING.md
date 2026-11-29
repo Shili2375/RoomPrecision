@@ -53,7 +53,7 @@ python Offline/room_project.py verify output/synthetic/synthetic.rpscan output/s
 python -m unittest discover -v -s Offline -p 'test_*.py'
 ~~~
 
-把 scope 明确的工程包、schema 和 AI_INSTRUCTIONS 提供给 GPT，获取绑定同一 manifestHash 的计划。建模器允许规则空间和尺寸包络。安装包络的长度、直径、方向、偏移、数量由 GLB 三角面独立复算。螺纹和头型以及复杂物体需要额外 CAD 工作。严格计划不执行任意命令或加载外部资源。返回 PASS、FAIL、UNKNOWN，CLI 退出码分别为 0、2、3。需要 N/A 的工程应单独记录明确依据。
+将验收范围明确的工程包、schema 和 AI_INSTRUCTIONS 提供给 GPT，获取绑定同一 manifestHash 的计划。建模器支持规则空间、尺寸包络、已确认对象的平移或移除。安装包络的长度、直径、方向、偏移、数量由 GLB 三角面独立复算。螺纹、头型及复杂物体需要额外 CAD 适配。返回 PASS、FAIL、UNKNOWN，CLI 退出码分别为 0、2、3。需要 N/A 的工程应单独记录明确依据。
 
 外部处理可对同一采集子图分别运行 prior、visual、geometry、joint。只有后两种添加点到面约束。原始帧和派生结果保存在各自目录。Open3D 使用经置信筛选的深度生成实际 TSDF 表面，输出观测网格草稿及预估容量记录。
 

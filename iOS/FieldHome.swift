@@ -73,7 +73,9 @@ struct FieldHome: View {
     private func list() async {
         do {
             let storage = store
-            projects = try await Task.detached(priority: .userInitiated) { try storage.list() }.value
+            let result = try await Task.detached(priority: .userInitiated) { try storage.library() }.value
+            projects = result.projects
+            if result.unreadable > 0 { failure = "\(result.unreadable) 个工程记录不可读取，已保留各自的本机文件。" }
         } catch { failure = error.localizedDescription }
     }
 

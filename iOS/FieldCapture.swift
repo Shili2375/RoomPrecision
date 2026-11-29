@@ -143,6 +143,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     private let ci = CIContext(options: [.cacheIntermediates: false])
     private var sample: SampleRequest?
     private var latestRoom: CapturedRoom?
+    private let roomSnapshotLock = NSLock()
     private var lastMesh: SurfaceModel?
     private var lastCheckpoint = -Double.infinity
     private var lastPhoto: (time: Double, pose: simd_float4x4)?
@@ -270,6 +271,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
                 try consume(frame, journal: journal, skipped: skipped, contiguous: contiguous)
             } catch {
                 writeFailure = error.localizedDescription
+                ingress.async { self.accepting = false }
                 let message = error.localizedDescription
                 DispatchQueue.main.async {
                     self.status = "已暂停写入，已完成记录可恢复。"
@@ -292,9 +294,9 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     }
 
     func captureSession(_ session: RoomCaptureSession, didUpdate room: CapturedRoom) {
-        writer.async {
-            if !self.ended { self.latestRoom = room }
-        }
+        roomSnapshotLock.lock()
+        latestRoom = room
+        roomSnapshotLock.unlock()
     }
 
     func captureSession(_ session: RoomCaptureSession, didEndWith data: CapturedRoomData, error: Error?) {
@@ -566,7 +568,10 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     private func writeCheckpoint(_ frame: ARFrame?, journal: FieldJournal, cloud: SurfaceModel? = nil) throws {
         let model = MeshCapture.snapshot(frame) ?? lastMesh
         let points = cloud ?? fusedCloud()
-        let room = try latestRoom.map { try RPContainer.encoder().encode($0) }
+        roomSnapshotLock.lock()
+        let snapshot = latestRoom
+        roomSnapshotLock.unlock()
+        let room = try snapshot.map { try RPContainer.encoder().encode($0) }
         try journal.checkpoint(mesh: model, cloud: points, structure: room)
         lastMesh = model
     }

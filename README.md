@@ -1,3 +1,15 @@
+# RoomPrecision Pro 0.5
+
+现场 LiDAR 采集、项目恢复、手机三维核验、空间标注及离线独立验收工作台。新工程入口支持 .rpscan 和 .rpresult，原有 PLY、.rptwin、CAD 报告与数字孪生工具也可打开。
+
+- [现场操作、工程格式和安装](docs/ENGINEERING.md)
+- [验收矩阵、已知范围与开发清单](docs/ACCEPTANCE.md)
+- [Polycam 对标证据](docs/research/polycam_findings.md)
+- [真机精度、消融和现场工时试验](docs/research/precision_experiments.md)
+- [最新 macOS、Python 与 IPA 构建](https://github.com/Shili2375/RoomPrecision/actions/workflows/validate.yml)
+
+以下保留 v0.4 基线与旧版工具说明。
+
 # RoomPrecision 0.4 — 房间精密测绘研发版
 
 独立 Swift / SwiftUI / ARKit 工程，兼容 RTAB-Map 的米制 PLY 文件，并附 Python RGB-D 离线视觉位姿优化器。**不是 RTAB-Map fork，也未宣称真机达到毫米级精度。** 目标是近似矩形房间的结构长宽高；不包括任意户型、门窗、家具的高精度表面重建。

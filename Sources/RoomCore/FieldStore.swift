@@ -124,6 +124,15 @@ public struct FieldCoverage: Codable, Sendable {
 }
 
 public struct FieldStore: Sendable {
+    public struct PackageReference: Codable, Sendable {
+        public let revision: Int
+        public let manifestHash: String
+
+        public init(revision: Int, manifestHash: String) {
+            self.revision = revision
+            self.manifestHash = manifestHash
+        }
+    }
     public let root: URL
     public static let minCaptureSpace = UInt64(256 * RPContainer.block)
     private static let maxProjectJSON = 8 * RPContainer.block
@@ -142,11 +151,16 @@ public struct FieldStore: Sendable {
     }
 
     public func list() throws -> [FieldProject] {
+        try library().projects
+    }
+
+    public func library() throws -> (projects: [FieldProject], unreadable: Int) {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        return try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        let files = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
             .filter { RPContainer.isID($0.lastPathComponent) }
-            .map { try load($0.lastPathComponent) }.sorted { $0.createdAt > $1.createdAt }
+        let projects = files.compactMap { try? load($0.lastPathComponent) }.sorted { $0.createdAt > $1.createdAt }
+        return (projects, files.count-projects.count)
     }
 
     public func create(_ project: FieldProject) throws {

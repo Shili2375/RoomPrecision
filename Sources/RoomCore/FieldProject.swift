@@ -153,15 +153,27 @@ public struct FieldDesign: Identifiable, Codable, Sendable {
         public var axisLocal: [Double]?
         public var baseFeatureId: String?
         public var angleToleranceDeg: Double?
+        public var threadPitchMM: Double?
+        public var headStyle: String?
+        public var material: String?
+        public var holeType: String?
+        public var targetWorldM: [Double]?
 
         public init(designation: String? = nil, geometryScope: String? = nil, lengthMM: Double? = nil,
-                    axisLocal: [Double]? = nil, baseFeatureId: String? = nil, angleToleranceDeg: Double? = nil) {
+                    axisLocal: [Double]? = nil, baseFeatureId: String? = nil, angleToleranceDeg: Double? = nil,
+                    threadPitchMM: Double? = nil, headStyle: String? = nil, material: String? = nil,
+                    holeType: String? = nil, targetWorldM: [Double]? = nil) {
             self.designation = designation
             self.geometryScope = geometryScope
             self.lengthMM = lengthMM
             self.axisLocal = axisLocal
             self.baseFeatureId = baseFeatureId
             self.angleToleranceDeg = angleToleranceDeg
+            self.threadPitchMM = threadPitchMM
+            self.headStyle = headStyle
+            self.material = material
+            self.holeType = holeType
+            self.targetWorldM = targetWorldM
         }
     }
 
@@ -315,9 +327,12 @@ public struct FieldProject: Identifiable, Codable, Sendable {
         for d in designs {
             guard d.originalNote.count <= 8192, d.anchorId.map(anchorIds.contains) ?? true,
                   d.objectId.map(RPContainer.isID) ?? true, d.quantity.map({ (1...1000).contains($0) }) ?? true,
-                  [d.toleranceMM, d.parameters.lengthMM, d.parameters.angleToleranceDeg].compactMap({ $0 })
+                  [d.toleranceMM, d.parameters.lengthMM, d.parameters.angleToleranceDeg, d.parameters.threadPitchMM].compactMap({ $0 })
                     .allSatisfy({ $0.isFinite && $0 > 0 && $0 <= 100_000 }),
                   d.parameters.axisLocal.map({ $0.count == 3 && $0.allSatisfy({ $0.isFinite && abs($0) <= 1 }) }) ?? true,
+                  d.parameters.targetWorldM.map({ $0.count == 3 && $0.allSatisfy({ $0.isFinite && abs($0) < 10_000 }) }) ?? true,
+                  [d.parameters.headStyle, d.parameters.material, d.parameters.holeType].compactMap({ $0 })
+                    .allSatisfy({ $0.count <= 160 }),
                   d.parameters.baseFeatureId.map(featureIds.contains) ?? true,
                   d.offsets.count <= 16,
                   d.offsets.allSatisfy({ featureIds.contains($0.referenceFeatureId) && $0.valueMM.isFinite && $0.valueMM > 0 }),

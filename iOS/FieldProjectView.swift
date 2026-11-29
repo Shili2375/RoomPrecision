@@ -170,6 +170,11 @@ struct FieldProjectView: View {
                             Button("撤销选点") { _ = pending.popLast() }.disabled(pending.isEmpty)
                             Button("记录") { editingMark = nil; markEditor = true }.disabled(pending.isEmpty || busy)
                         }.font(.subheadline)
+                        if (2...3).contains(pending.count) && pending.allSatisfy({ $0.normal != nil }) {
+                            Button(pending.count == 2 ? "以选定参考面求交线点" : "以选定参考面求角点") {
+                                intersection(in: project)
+                            }.font(.caption).buttonStyle(.bordered)
+                        }
                         if let markedAnchor, pending.count == 1 {
                             Button("将已选点重新绑定到原锚点") {
                                 let picked = pending[0]
@@ -355,6 +360,27 @@ struct FieldProjectView: View {
         }
         if pending.count >= 2 { lines.append(pending.map(\.worldM)) }
         return lines
+    }
+
+    private func intersection(in project: FieldProject) {
+        let planes = pending.compactMap { anchor in anchor.normal.flatMap { FieldPlane(origin: anchor.worldM, surfaceNormal: $0) } }
+        let center = pending.map(\.worldM).reduce(Point(0, 0, 0), +) / Double(max(1, pending.count))
+        var point: Point?
+        if planes.count == 2, let line = FieldGeometry.edge(planes[0], planes[1]) {
+            point = line.point + line.direction*(center-line.point).dot(line.direction)
+        } else if planes.count == 3 {
+            point = FieldGeometry.corner(planes[0], planes[1], planes[2])
+        }
+        guard let point, point.finite, (point-center).norm < 0.35 else {
+            message = "所选参考面夹角不足，或交点离观测区太远。请在交界附近重新选点。"
+            return
+        }
+        let sources = Array(Set(pending.flatMap(\.evidenceRefs))).sorted()
+        var a = FieldAnchor(worldM: point, submapId: project.mainSubmap, geometryRevision: project.geometryRevision,
+                            evidenceRefs: sources)
+        a.source = "algorithm_fitted"
+        pending = [a]
+        message = "已生成待确认的参考面交点。"
     }
 
     private func reload() async {

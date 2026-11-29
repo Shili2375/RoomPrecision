@@ -103,3 +103,18 @@ def fastener_spec(request, inputs):
         guides.append((f, offset["valueMM"]))
     require(len({base_axis, *(AXES[f["axis"]] for f, _ in guides)}) == 3, "reference edges must span the surface")
     return np.asarray(axis), normal, installation, guides, params
+
+
+def object_operation(request, inputs):
+    if request.get("state") != "recorded" or request.get("operation") not in ("move", "remove"):
+        raise LookupError("object directive needs confirmation or an unsupported adapter")
+    obj = inputs.objects.get(request.get("objectId"), {})
+    if obj.get("state") != "confirmed":
+        raise LookupError("confirm the affected object before moving or removing it")
+    if request["operation"] == "remove":
+        return obj["id"], None, None
+    target = request.get("parameters", {}).get("targetWorldM")
+    tolerance = request.get("toleranceMM")
+    if not vector(target) or not number(tolerance, high=1000):
+        raise LookupError("moving an existing object requires an explicit center and tolerance")
+    return obj["id"], np.asarray(target, dtype=float), tolerance
