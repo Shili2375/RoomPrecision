@@ -5,8 +5,11 @@ import RoomCore
 @main struct RoomPrecisionApp: App {
     var body: some Scene { WindowGroup { SurveyView() } }
 }
+private struct TwinLaunch:Identifiable {let id=UUID();let source:SurfaceModel;let yaw:Double;let archive:RGBDArchive?;var restored:TwinDocument?=nil}
 struct SurveyView: View {
     @State private var importing=false
+    @State private var projectImport=false
+    @State private var twinLaunch:TwinLaunch?
     @State private var scanning=false
     @State private var working=false
     @State private var up:UpAxis = .y
@@ -22,7 +25,7 @@ struct SurveyView: View {
     @AppStorage("calReferenceFar") private var referenceFar=""
     @State private var activeCalibration:DepthCalibration?
     @State private var resultCalibration:DepthCalibration?
-    @State private var recordRGBD=false
+    @State private var recordRGBD=true
     @State private var rgbdArchive:RGBDArchive?
     @State private var failure:String?
     @State private var refs=["","",""]
@@ -33,11 +36,19 @@ struct SurveyView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:20) {
-                    Text("RoomPrecision / 03").font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Text("RoomPrecision / 04").font(.caption.monospaced()).foregroundStyle(.secondary)
                     Text("房间精密测绘").font(.largeTitle.bold())
                     Text("扫描真实空间，自动生成三维表面模型与结构尺寸。支持交互查看和导出。")
                         .foregroundStyle(.secondary)
-                    if let surface {ModelPanel(model:surface).id(surface.id)}
+                    if let surface {
+                        Button {
+                            let direction=result?.yawDegrees ?? 0
+                            let angle=surface.up == .y ? direction : -direction
+                            twinLaunch=TwinLaunch(source:surface,yaw:angle,archive:rgbdArchive)
+                        } label: { Label("进入精密数字孪生工作台",systemImage:"cube.transparent").frame(maxWidth:.infinity).padding(12) }.buttonStyle(.borderedProminent).disabled(working)
+                        ModelPanel(model:surface).id(surface.id)
+                    }
+                    Button {projectImport=true} label:{Label("打开孪生工程 (.rptwin)",systemImage:"folder").frame(maxWidth:.infinity)}.buttonStyle(.bordered).disabled(working)
                     if working {ProgressView("正在分析结构尺寸…")}
                     GroupBox("扫描设置") {
                         VStack(alignment:.leading,spacing:12) {
@@ -113,8 +124,28 @@ struct SurveyView: View {
                     }
                 }.padding(20)
             }.navigationTitle("精密测绘").navigationBarTitleDisplayMode(.inline)
-        }.sheet(isPresented:$scanning) { LiveScanView(calibration:activeCalibration,recordRGBD:recordRGBD) { clouds,status,archive,mesh in processLive(clouds,status:status,archive:archive,mesh:mesh) } }.fileImporter(isPresented:$importing,allowedContentTypes:[.item],allowsMultipleSelection:true) { selection in
+        }.sheet(item:$twinLaunch){launch in TwinWorkspace(source:launch.source,yaw:launch.yaw,archive:launch.archive,restored:launch.restored)}
+        .fileImporter(isPresented:$projectImport,allowedContentTypes:[.item]){selection in
+            switch selection{case .success(let url):openTwin(url);case .failure(let e):failure=e.localizedDescription}
+        }
+        .sheet(isPresented:$scanning) { LiveScanView(calibration:activeCalibration,recordRGBD:recordRGBD) { clouds,status,archive,mesh in processLive(clouds,status:status,archive:archive,mesh:mesh) } }.fileImporter(isPresented:$importing,allowedContentTypes:[.item],allowsMultipleSelection:true) { selection in
             switch selection {case .success(let urls): process(urls);case .failure(let error):failure=error.localizedDescription}
+        }
+    }
+    private func openTwin(_ url:URL){
+        working=true;failure=nil
+        Task {
+            do {
+                let pair=try await Task.detached(priority:.userInitiated){
+                    let access=url.startAccessingSecurityScopedResource();defer{if access{url.stopAccessingSecurityScopedResource()}}
+                    let size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+                    guard size>0,size<500_000_000 else{throw RoomError.invalid("工程文件太大或不可读")}
+                    let d=try PropertyListDecoder().decode(TwinDocument.self,from:Data(contentsOf:url,options:.mappedIfSafe))
+                    return (d,try d.model())
+                }.value
+                twinLaunch=TwinLaunch(source:pair.1,yaw:0,archive:nil,restored:pair.0)
+            }catch{failure=error.localizedDescription}
+            working=false
         }
     }
     private func startScan() {

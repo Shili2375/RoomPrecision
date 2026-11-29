@@ -52,4 +52,4 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -r Offline/requirements.txt
-      - run: cd Offline && python -m unittest -v test_refine.py
+      - run: cd Offline && python -m unittest discover -v -s . -p 'test_*.py'

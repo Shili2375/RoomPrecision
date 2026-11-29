@@ -4,7 +4,7 @@ import UIKit
 import simd
 import RoomCore
 
-private enum ModelMode:String,CaseIterable,Identifiable {
+enum ModelMode:String,CaseIterable,Identifiable {
     case surface="实体",wire="线框",points="点云"
     var id:String{rawValue}
 }
@@ -81,10 +81,15 @@ struct ModelPanel:View {
     }
 }
 
-private struct ModelViewport:UIViewRepresentable {
+struct ModelViewport:UIViewRepresentable {
     let model:SurfaceModel
     let mode:ModelMode
     let hideCeiling:Bool
+    var onPick:((Point)->Void)? = nil
+    var markers:[Point] = []
+    var boxes:[TwinBox] = []
+    var showSurface=true
+    func makeCoordinator()->Coordinator {Coordinator(self)}
     func makeUIView(context:Context)->SCNView {
         let view=SCNView(frame:.zero)
         view.backgroundColor=UIColor(red:0.055,green:0.075,blue:0.10,alpha:1)
@@ -127,15 +132,49 @@ private struct ModelViewport:UIViewRepresentable {
             let m=SCNMaterial();m.diffuse.contents=UIColor(red:0.35,green:0.84,blue:0.94,alpha:1);m.lightingModel = .constant;materials=[m]
         }
         let geometry=SCNGeometry(sources:sources,elements:elements);geometry.materials=materials
-        let mesh=SCNNode(geometry:geometry);scene.rootNode.addChildNode(mesh)
+        let mesh=SCNNode(geometry:geometry);mesh.categoryBitMask=1;mesh.isHidden = !showSurface;scene.rootNode.addChildNode(mesh)
+        for b in boxes where !hideCeiling || b.classification != 3 {
+            let g=SCNBox(width:CGFloat(b.size.x),height:CGFloat(b.size.y),length:CGFloat(b.size.z),chamferRadius:0)
+            let m=SCNMaterial();m.diffuse.contents=color(b.classification);m.transparency=showSurface ? 0.45:1;m.isDoubleSided=true;g.materials=[m]
+            let n=SCNNode(geometry:g);n.position=SCNVector3(Float(b.center.x),Float(b.center.y),Float(b.center.z));n.categoryBitMask=2;scene.rootNode.addChildNode(n)
+        }
         let camera=SCNNode();camera.camera=SCNCamera();camera.camera?.zNear=0.01;camera.camera?.zFar=Double(size)*20
         camera.position=SCNVector3(center.x+size*0.95,center.y+size*0.85,center.z+size*1.25);camera.look(at:center);scene.rootNode.addChildNode(camera)
         let ambient=SCNNode();ambient.light=SCNLight();ambient.light?.type = .ambient;ambient.light?.intensity=650;scene.rootNode.addChildNode(ambient)
         let light=SCNNode();light.light=SCNLight();light.light?.type = .directional;light.light?.intensity=950;light.eulerAngles=SCNVector3(-0.8,0.6,0);scene.rootNode.addChildNode(light)
         view.scene=scene;view.pointOfView=camera;view.defaultCameraController.target=center
+        if onPick != nil {
+            let tap=UITapGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.pick(_:)))
+            view.addGestureRecognizer(tap)
+        }
+        context.coordinator.updateMarkers(view,markers:markers)
         return view
     }
-    func updateUIView(_ uiView:SCNView,context:Context){}
+    func updateUIView(_ uiView:SCNView,context:Context){context.coordinator.parent=self;context.coordinator.updateMarkers(uiView,markers:markers)}
+    final class Coordinator:NSObject {
+        var parent:ModelViewport
+        var markerNodes:[SCNNode]=[]
+        var lastMarkers:[Point]=[]
+        init(_ parent:ModelViewport){self.parent=parent}
+        @objc func pick(_ g:UITapGestureRecognizer){
+            guard let view=g.view as? SCNView,let callback=parent.onPick else{return}
+            let p=g.location(in:view)
+            if parent.model.isMesh && parent.mode != .points {
+                guard let hit=view.hitTest(p,options:[.categoryBitMask:1,.backFaceCulling:false]).first else{return}
+                let q=hit.worldCoordinates;callback(Point(Double(q.x),Double(q.y),Double(q.z)));return
+            }
+            let points=parent.model.vertices,step=max(1,(points.count-1)/30000+1)
+            var best:Point?,distance:CGFloat=20,depth:Float=1
+            for i in Swift.stride(from:0,to:points.count,by:step){let q=parent.model.yUp(points[i]),v=view.projectPoint(SCNVector3(Float(q.x),Float(q.y),Float(q.z)));guard v.z>=0,v.z<=1 else{continue};let d=hypot(CGFloat(v.x)-p.x,CGFloat(v.y)-p.y);if d<distance-0.5 || (abs(d-distance)<=0.5 && v.z<depth){best=q;distance=d;depth=v.z}}
+            if let best{callback(best)}
+        }
+        func updateMarkers(_ view:SCNView,markers:[Point]){
+            if markers.count==lastMarkers.count && zip(markers,lastMarkers).allSatisfy({$0.0.x==$0.1.x && $0.0.y==$0.1.y && $0.0.z==$0.1.z}){return}
+            lastMarkers=markers;markerNodes.forEach{$0.removeFromParentNode()};markerNodes=[]
+            guard let root=view.scene?.rootNode else{return}
+            for (i,p) in markers.enumerated(){let sphere=SCNSphere(radius:0.025);let m=SCNMaterial();m.diffuse.contents=i==0 ? UIColor.systemOrange:UIColor.systemGreen;m.lightingModel = .constant;sphere.materials=[m];let node=SCNNode(geometry:sphere);node.position=SCNVector3(Float(p.x),Float(p.y),Float(p.z));node.categoryBitMask=2;root.addChildNode(node);markerNodes.append(node)}
+        }
+    }
     private func color(_ c:UInt8)->UIColor {
         // ARMeshClassification raw values: none, wall, floor, ceiling, table, seat, window, door.
         switch c {

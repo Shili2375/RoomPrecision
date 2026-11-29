@@ -26,10 +26,10 @@ final class KeyframeRecorder {
     func record(_ frame:ARFrame, width:Int,height:Int,depth:UnsafeMutableRawPointer,confidence:UnsafeMutableRawPointer,depthStride:Int,confidenceStride:Int) {
         guard frames.count<capacity,frame.timestamp-last>=0.9 else{return}
         let image=CIImage(cvPixelBuffer:frame.capturedImage)
-        let scale=min(1,960/max(image.extent.width,image.extent.height))
+        let scale=min(1,1600/max(image.extent.width,image.extent.height))
         let scaled=image.transformed(by:CGAffineTransform(scaleX:scale,y:scale))
         let bounds=scaled.extent.integral
-        guard let cg=context.createCGImage(scaled,from:bounds),let jpeg=context.jpegRepresentation(of:CIImage(cgImage:cg),colorSpace:CGColorSpaceCreateDeviceRGB(),options:[:]) else{return}
+        guard let cg=context.createCGImage(scaled,from:bounds),let jpeg=context.jpegRepresentation(of:CIImage(cgImage:cg),colorSpace:CGColorSpaceCreateDeviceRGB(),options:[.lossyCompressionQuality:0.82]) else{return}
         var d=Data(capacity:width*height*4),c=Data(capacity:width*height)
         for y in 0..<height {d.append(depth.advanced(by:y*depthStride).assumingMemoryBound(to:UInt8.self),count:width*4);c.append(confidence.advanced(by:y*confidenceStride).assumingMemoryBound(to:UInt8.self),count:width)}
         let k=frame.camera.intrinsics, r=frame.camera.imageResolution, sx=Double(cg.width)/Double(r.width),sy=Double(cg.height)/Double(r.height)
