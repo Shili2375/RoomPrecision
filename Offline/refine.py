@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Offline RGB-D visual pose correction; ARKit pose priors + robust PnP constraints.
+Not a standalone structure-from-motion system. Input: RoomPrecision RGBDArchive v1.
+"""
+import argparse, base64, json
+from pathlib import Path
+import cv2
+import numpy as np
+from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation
+
+AXIS = np.diag([1., -1., -1., 1.])  # OpenCV camera -> ARKit camera
+
+def matrix(k):
+    fx, fy, cx, cy = k
+    return np.array([[fx,0,cx],[0,fy,cy],[0,0,1]],float)
+
+def load_archive(path):
+    archive=json.loads(Path(path).read_text())
+    if archive.get('version') != 1 or not 2 <= len(archive['frames']) <= 90: raise ValueError('need 2–90 v1 RGB-D frames')
+    cal=archive.get('calibration') or {'scale':1,'offsetM':0}
+    if not .9 <= cal['scale'] <= 1.1 or abs(cal['offsetM']) > .1: raise ValueError('invalid calibration')
+    result=[]; orb=cv2.ORB_create(nfeatures=2500)
+    for f in archive['frames']:
+        w,h,dw,dh=(f[x] for x in ('width','height','depthWidth','depthHeight'))
+        if not (0<w<=2048 and 0<h<=2048 and 0<dw<=1024 and 0<dh<=1024): raise ValueError('invalid image sizes')
+        gray=cv2.imdecode(np.frombuffer(base64.b64decode(f['jpeg']),np.uint8),cv2.IMREAD_GRAYSCALE)
+        if gray is None or gray.shape!=(h,w): raise ValueError('invalid RGB frame')
+        d=np.frombuffer(base64.b64decode(f['depthLE']),'<f4').reshape(dh,dw).astype(float)
+        c=np.frombuffer(base64.b64decode(f['confidence']),np.uint8).reshape(dh,dw)
+        d=d*cal['scale']+cal['offsetM'];d[(c!=2)|~np.isfinite(d)|(d<.25)|(d>4)]=np.nan
+        pose=np.asarray(f['cameraToWorld'],float).reshape(4,4,order='F')@AXIS
+        k=matrix(f['intrinsics']);
+        if not np.isfinite(pose).all() or not np.isfinite(k).all() or min(k[0,0],k[1,1])<=0 or np.linalg.det(pose[:3,:3])<.9: raise ValueError('invalid pose/intrinsics')
+        kp,desc=orb.detectAndCompute(gray,None)
+        result.append(dict(depth=d, K=k, pose=pose, keypoints=kp, desc=desc, width=w,height=h))
+    return result
+
+def backproject(pixels, depths, k):
+    xy=np.asarray(pixels,float); z=np.asarray(depths,float)
+    return np.column_stack(((xy[:,0]-k[0,2])*z/k[0,0],(xy[:,1]-k[1,2])*z/k[1,1],z))
+
+def depth_at(frame,pixels):
+    d=frame['depth']; h,w=d.shape; xy=np.asarray(pixels)
+    x=np.clip(np.rint(xy[:,0]*w/frame['width']).astype(int),0,w-1)
+    y=np.clip(np.rint(xy[:,1]*h/frame['height']).astype(int),0,h-1)
+    return d[y,x]
+
+def pnp(points, pixels, k):
+    if len(points)<24:return None
+    ok,rv,tv,idx=cv2.solvePnPRansac(np.asarray(points,np.float32),np.asarray(pixels,np.float32),k,None,iterationsCount=150,reprojectionError=2.5,confidence=.999,flags=cv2.SOLVEPNP_EPNP)
+    if not ok or idx is None or len(idx)<20 or len(idx)/len(points)<.45:return None
+    idx=idx.ravel();rv,tv=cv2.solvePnPRefineLM(np.asarray(points,np.float32)[idx],np.asarray(pixels,np.float32)[idx],k,None,rv,tv)
+    transform=np.eye(4);transform[:3,:3]=cv2.Rodrigues(rv)[0];transform[:3,3]=tv.ravel()
+    projected=cv2.projectPoints(np.asarray(points,np.float32)[idx],rv,tv,k,None)[0].reshape(-1,2)
+    rms=float(np.sqrt(np.mean(np.sum((projected-np.asarray(pixels)[idx])**2,axis=1))))
+    return transform,len(idx),rms
+
+def visual_edge(a,b):
+    if a['desc'] is None or b['desc'] is None:return None
+    matcher=cv2.BFMatcher(cv2.NORM_HAMMING)
+    matches=matcher.knnMatch(a['desc'],b['desc'],k=2)
+    reverse=matcher.match(b['desc'],a['desc']); rev={m.queryIdx:m.trainIdx for m in reverse}
+    good=[m[0] for m in matches if len(m)==2 and m[0].distance<.72*m[1].distance and rev.get(m[0].trainIdx)==m[0].queryIdx]
+    if len(good)<24:return None
+    pa=np.array([a['keypoints'][m.queryIdx].pt for m in good]);pb=np.array([b['keypoints'][m.trainIdx].pt for m in good]);d=depth_at(a,pa); valid=np.isfinite(d)
+    found=pnp(backproject(pa[valid],d[valid],a['K']),pb[valid],b['K'])
+    if found is None:return None
+    t,n,rms=found # camera i -> camera j
+    prior=np.linalg.inv(b['pose'])@a['pose'];delta=np.linalg.inv(prior)@t
+    if np.linalg.norm(delta[:3,3])>.35 or Rotation.from_matrix(delta[:3,:3]).magnitude()>np.deg2rad(15):return None
+    return t,n,rms
+
+def vec(t):return np.r_[t[:3,3],Rotation.from_matrix(t[:3,:3]).as_rotvec()]
+def tf(v):
+    t=np.eye(4);t[:3,:3]=Rotation.from_rotvec(v[3:]).as_matrix();t[:3,3]=v[:3];return t
+
+def optimize(priors,edges):
+    if not edges:return priors,{'visualEdges':0,'optimized':False}
+    def poses(x):return [priors[0]]+[tf(x[i*6:i*6+6])@p for i,p in enumerate(priors[1:])]
+    def residual(x):
+        ps=poses(x); out=[]
+        # ARKit priors keep scale, gravity and poorly textured regions stable.
+        for i in range(len(ps)-1):out.extend(x[i*6:i*6+6]*np.array([12,12,12,20,20,20]))
+        for i,j,t,n,rms in edges:
+            predicted=np.linalg.inv(ps[j])@ps[i];delta=np.linalg.inv(t)@predicted
+            weight=min(3.,np.sqrt(n/30))/max(1.,rms)
+            out.extend(vec(delta)*np.array([35,35,35,45,45,45])*weight)
+        return np.asarray(out)
+    # Sparse numerical Jacobian: edges affect only the two endpoint poses.
+    from scipy.sparse import lil_matrix
+    n=len(priors)-1; jac=lil_matrix((6*(n+len(edges)),6*n),dtype=int)
+    for i in range(n):jac[i*6:(i+1)*6,i*6:(i+1)*6]=1
+    for row,(i,j,*_) in enumerate(edges,start=n):
+        for a in (i,j):
+            if a>0:jac[row*6:(row+1)*6,(a-1)*6:a*6]=1
+    initial=np.zeros(6*n);opt=least_squares(residual,initial,jac_sparsity=jac.tocsr(),loss='soft_l1',max_nfev=60)
+    if not opt.success or not np.isfinite(opt.x).all():return priors,{'visualEdges':len(edges),'optimized':False,'warning':'optimizer did not converge'}
+    return poses(opt.x),{'visualEdges':len(edges),'optimized':True,'initialResidualRMS':float(np.sqrt(np.mean(residual(initial)**2))),'finalResidualRMS':float(np.sqrt(np.mean(residual(opt.x)**2)))}
+
+def cloud(frames,poses):
+    blocks=[]
+    for f,p in zip(frames,poses):
+        d=f['depth']; h,w=d.shape; y,x=np.mgrid[0:h:2,0:w:2];z=d[y,x]; good=np.isfinite(z)
+        pixels=np.column_stack((x[good]*f['width']/w,y[good]*f['height']/h));points=backproject(pixels,z[good],f['K']);blocks.append(points@p[:3,:3].T+p[:3,3])
+    a=np.concatenate(blocks)
+    if len(a)<500:raise ValueError('not enough valid depth points')
+    keys=np.floor(a/.012).astype(np.int64);_,idx=np.unique(keys,axis=0,return_inverse=True);idx=idx.ravel();count=np.bincount(idx);return np.column_stack([np.bincount(idx,weights=a[:,i])/count for i in range(3)])
+
+def write_ply(path,a):
+    header=f'ply\nformat binary_little_endian 1.0\nelement vertex {len(a)}\nproperty float x\nproperty float y\nproperty float z\nend_header\n'
+    with open(path,'wb') as f:f.write(header.encode());f.write(a.astype('<f4').tobytes())
+
+def main():
+    parser=argparse.ArgumentParser();parser.add_argument('archive');parser.add_argument('output');args=parser.parse_args();frames=load_archive(args.archive);prior=[f['pose'] for f in frames];edges=[]
+    for j,b in enumerate(frames):
+        candidates=set(range(max(0,j-3),j))
+        # Non-adjacent loop candidates within 1.5 m of the estimated camera location.
+        distant=[i for i in range(j-4) if np.linalg.norm(prior[i][:3,3]-prior[j][:3,3])<1.5]
+        candidates.update(sorted(distant,key=lambda i:np.linalg.norm(prior[i][:3,3]-prior[j][:3,3]))[:4])
+        for i in sorted(candidates):
+            e=visual_edge(frames[i],b)
+            if e:edges.append((i,j,*e))
+    poses,report=optimize(prior,edges);out=Path(args.output);out.mkdir(parents=True,exist_ok=True);write_ply(out/'prior.ply',cloud(frames,prior));write_ply(out/'refined.ply',cloud(frames,poses));report.update(frames=len(frames),nonAdjacentEdges=sum(j-i>3 for i,j,*_ in edges),warning='Pose residuals are not absolute survey accuracy; compare independently measured dimensions.');(out/'visual-report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+if __name__=='__main__':main()

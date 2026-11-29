@@ -1,0 +1,25 @@
+name: RoomPrecision
+options:
+  deploymentTarget:
+    iOS: '16.0'
+packages:
+  RoomPrecision:
+    path: .
+targets:
+  RoomPrecision:
+    type: application
+    platform: iOS
+    sources: [iOS]
+    dependencies:
+      - package: RoomPrecision
+        product: RoomCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.roomprecision.survey
+        SWIFT_VERSION: '5.0'
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: 用于 LiDAR 房间扫描与空间定位。
+        INFOPLIST_KEY_CFBundleDisplayName: 精密测绘
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        TARGETED_DEVICE_FAMILY: '1,2'
+        CODE_SIGN_STYLE: Automatic
