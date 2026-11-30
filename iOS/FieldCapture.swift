@@ -878,9 +878,13 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
                 return
             }
             do {
-                let kind = highResolution ? "high_resolution_still" : "manual_video_still"
-                let metadata = frameRecord(frame, submap: journal.submap.id, jpeg: image, depth: nil, kind: kind)
-                _ = try journal.append(metadata, jpeg: image.data)
+                let depth = frame.sceneDepth.flatMap(DepthAccess.init)
+                let ratio = Double(image.width)/Double(image.height)
+                let aligned = depth.flatMap { abs(Double($0.width)/Double($0.height)-ratio) < 0.015 ? $0 : nil }
+                let kind = aligned == nil ? (highResolution ? "high_resolution_still" : "manual_video_still") :
+                    (highResolution ? "high_resolution_rgbd" : "manual_rgbd_sensor")
+                let metadata = frameRecord(frame, submap: journal.submap.id, jpeg: image, depth: aligned, kind: kind)
+                _ = try journal.append(metadata, jpeg: image.data, depth: aligned?.depthBytes(), confidence: aligned?.confidenceBytes())
                 let message = usedStillAPI ? "照片已保存 \(image.width) × \(image.height)。" :
                     "系统高清补拍未返回图像。已保存实际相机帧 \(image.width) × \(image.height)。"
                 DispatchQueue.main.async { self.warning = message }

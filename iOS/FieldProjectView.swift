@@ -3,9 +3,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct FieldProjectView: View {
-    private enum Layer: String, CaseIterable {
-        case mesh = "网格", points = "点云", plan = "俯视", objects = "语义", calibrated = "校正"
-    }
     private struct Inspection: Identifiable {
         let id = UUID()
         let model: SurfaceModel
@@ -15,8 +12,6 @@ struct FieldProjectView: View {
     let id: String
     @State private var project: FieldProject?
     @State private var scene: FieldScene?
-    @State private var layer = Layer.mesh
-    @State private var hideCeiling = true
     @State private var selectedSubmap: String?
     @State private var isolatedModel: SurfaceModel?
     @State private var capture = false
@@ -26,7 +21,6 @@ struct FieldProjectView: View {
     @State private var busy = false
     @State private var message: String?
     @State private var pending: [FieldAnchor] = []
-    @State private var picking = false
     @State private var editingMark: FieldMark?
     @State private var markEditor = false
     @State private var designEditor: FieldDesign?
@@ -41,8 +35,12 @@ struct FieldProjectView: View {
     @State private var markedAnchor: String?
     @State private var correction: TwinCorrection?
     @State private var calibratedMesh: SurfaceModel?
-    @State private var showGaps = false
     @State private var inspection: Inspection?
+    @State private var viewerOpen = false
+    @State private var viewerFocus: FieldModelWorkspace.Focus = .preferred
+    @State private var viewerExit: FieldModelWorkspace.Exit = .close
+    @State private var openAfterCapture = false
+    @State private var rebuilding = false
 
     var body: some View {
         ScrollView {
@@ -62,11 +60,14 @@ struct FieldProjectView: View {
         .navigationTitle(project?.name ?? "现场工程")
         .navigationBarTitleDisplayMode(.inline)
         .task { await reload() }
-        .fullScreenCover(isPresented: $capture) {
+        .fullScreenCover(isPresented: $capture, onDismiss: restoreViewerAfterCapture) {
             if let project {
                 FieldCaptureFlow(store: store, project: project, photos: $photos,
                                  weightedFusion: $weightedFusion, roomPlan: $roomPlan, finish: commitCapture)
             }
+        }
+        .fullScreenCover(isPresented:$viewerOpen,onDismiss:completeViewerExit) {
+            if let project { workspace(project) }
         }
         .sheet(isPresented: $markEditor, onDismiss: { editingMark = nil }) {
             if let project {
@@ -88,9 +89,52 @@ struct FieldProjectView: View {
         .sheet(item: $inspection) { request in FieldInspectionView(source: request.model, worldRange: request.range) }
         .fileImporter(isPresented: $resultImport, allowedContentTypes: [.item]) { result in
             switch result {
-            case .success(let url): loadModelResult(url)
+            case .success(let url):
+                if url.pathExtension.lowercased()=="rprecon" { importReconstruction(url) }
+                else { loadModelResult(url) }
             case .failure(let error): message = error.localizedDescription
             }
+        }
+    }
+
+    private func workspace(_ project: FieldProject) -> some View {
+        let main = selectedSubmap == nil
+        let marker = project.anchors.first(where: { $0.id == markedAnchor && $0.state == "bound" })
+        return FieldModelWorkspace(name:project.name,raw:main ? scene?.mesh : isolatedModel,cloud:main ? scene?.cloud : nil,
+                                   reconstruction:main ? scene?.reconstruction : nil,corrected:main ? calibratedMesh : nil,
+                                   objects:main ? project.objects : [], markers:marker.map { [$0.worldM] } ?? [],
+                                   lines:visibleLines(project),fittedGaps:main ? scene?.coverage.unobservedFittedCells ?? [] : [],
+                                   updating:rebuilding,independent:!main,focus:viewerFocus,canRebind:markedAnchor != nil,
+                                   pending:$pending,finish:{ action in viewerExit=action; viewerOpen=false },
+                                   pick:{ p,n in pick(p,normal:n,project:project) },intersect:{ intersection(in:project) },
+                                   rebuild:rebuildCurrent)
+    }
+
+    private func completeViewerExit() {
+        let action=viewerExit
+        viewerExit = .close
+        switch action {
+        case .close: break
+        case .mark: editingMark=nil; markEditor=true
+        case .crop(let model): inspect(model)
+        case .importDraft: resultImport=true
+        case .supplement: capture=true
+        case .rebind:
+            guard let markedAnchor, let point=pending.first, pending.count==1,
+                  let project else { return }
+            let object=project.anchors.first(where: { $0.id==markedAnchor })?.objectId
+            applyEdit { p in
+                try p.rebindAnchor(markedAnchor,to:point.worldM,normal:point.normal,
+                                   object:p.objects.first { $0.id==object })
+            }
+            if message==nil { pending=[] }
+        }
+    }
+
+    private func restoreViewerAfterCapture() {
+        if openAfterCapture {
+            openAfterCapture=false
+            viewerOpen=true
         }
     }
 
@@ -101,7 +145,7 @@ struct FieldProjectView: View {
                     capture = true
                 } label: {
                     Label(project.geometryPath == nil ? "开始采集" : "局部补扫", systemImage: "camera.viewfinder")
-                }.buttonStyle(.borderedProminent).disabled(busy)
+                }.buttonStyle(.borderedProminent).disabled(busy || rebuilding)
                 if project.geometryPath != nil {
                     Text("补扫先定位到原有表面。重定位或几何核验失败时，采集会出现在独立子图中。").font(.caption)
                 }
@@ -129,66 +173,29 @@ struct FieldProjectView: View {
     }
 
     @ViewBuilder private func scenePanel(_ project: FieldProject) -> some View {
-        if let model = selectedSubmap == nil ? scene?.mesh : isolatedModel {
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("模型", selection: $layer) {
-                    ForEach(Layer.allCases.filter { $0 != .calibrated || calibratedMesh != nil && selectedSubmap == nil },
-                            id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented)
-                let display = layer == .calibrated ? calibratedMesh ?? model :
-                    layer == .points && selectedSubmap == nil ? scene?.cloud ?? model : model
-                let pointMode = layer == .points || !display.isMesh
-                let main = selectedSubmap == nil
-                let canAnnotate = main && layer != .calibrated
-                let markerPoints = canAnnotate ? ((markedAnchor.flatMap { id in project.anchors.first { $0.id == id && $0.state == "bound" } }
-                    .map { [$0.worldM] } ?? []) + pending.map(\.worldM)) : []
-                let lines = canAnnotate ? visibleLines(project) : []
-                let objects = main && layer == .objects ? project.objects.map(\.box) : []
-                let gaps = main && showGaps ? scene?.coverage.unobservedFittedCells ?? [] : []
-                let visibleGaps = gaps.filter { !hideCeiling || $0.fittedFace != 5 }.map(\.centerM)
-                ModelViewport(model: display, mode: pointMode ? .points : .surface, hideCeiling: hideCeiling,
-                              markers: markerPoints, boxes: objects, showSurface: layer != .objects || objects.isEmpty,
-                              topDown: layer == .plan, markerLines: lines, gapPoints: visibleGaps, onSurfacePick: { p, normal in
-                    if canAnnotate && layer != .objects && picking { pick(p, normal: normal, project: project) }
-                })
-                .id("\(display.id)-\(layer.rawValue)-\(hideCeiling)-\(project.revision)")
-                .frame(height: 340).clipShape(RoundedRectangle(cornerRadius: 16))
-                Toggle("隐藏已分类的天花板", isOn: $hideCeiling).font(.caption)
-                Button { inspect(display) } label: { Label("全屏检查与裁剪", systemImage: "viewfinder") }
-                    .buttonStyle(.bordered).disabled(busy)
-                if main && !(scene?.coverage.unobservedFittedCells.isEmpty ?? true) {
-                    Toggle("标出拟合范围内缺少观测的区域", isOn: $showGaps).font(.caption)
-                }
-                if canAnnotate {
-                    Toggle("在模型上选点", isOn: $picking)
-                    if picking {
-                        HStack {
-                            Text("已选 \(pending.count) / \(FieldGeometry.maximumSelection) 点")
-                            Spacer()
-                            Button("撤销选点") { _ = pending.popLast() }.disabled(pending.isEmpty)
-                            Button("记录") { editingMark = nil; markEditor = true }.disabled(pending.isEmpty || busy)
-                        }.font(.subheadline)
-                        if (2...3).contains(pending.count) && pending.allSatisfy({ $0.normal != nil }) {
-                            Button(pending.count == 2 ? "以选定参考面求交线点" : "以选定参考面求角点") {
-                                intersection(in: project)
-                            }.font(.caption).buttonStyle(.bordered)
-                        }
-                        if let markedAnchor, pending.count == 1 {
-                            Button("将已选点重新绑定到原锚点") {
-                                let picked = pending[0]
-                                let object = project.anchors.first(where: { $0.id == markedAnchor })?.objectId
-                                applyEdit { p in
-                                    try p.rebindAnchor(markedAnchor, to: picked.worldM, normal: picked.normal,
-                                                       object: p.objects.first { $0.id == object })
-                                }
-                                pending = []
-                            }.disabled(busy)
+        let main=selectedSubmap==nil
+        let draft=main ? scene?.reconstruction : nil
+        let raw=main ? scene?.mesh : isolatedModel
+        if draft != nil || raw != nil || scene?.cloud != nil {
+            GroupBox {
+                VStack(alignment:.leading,spacing:10) {
+                    HStack {
+                        Label("三维工作台",systemImage:"cube.transparent").font(.headline)
+                        Spacer()
+                        if rebuilding { ProgressView() }
+                    }
+                    Text(draft?.photo != nil ? "实景照片、结构与原始扫描可切换" :
+                         draft != nil ? "已有优化几何 · 照片覆盖不足" : "可查看原始诊断并处理现有扫描")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let error=scene?.reconstructionError,main { Text(error).font(.caption).foregroundStyle(.orange) }
+                    HStack {
+                        Button { viewerFocus=main ? .preferred : .raw; viewerOpen=true } label: {
+                            Label("打开三维查看器",systemImage:"arrow.up.left.and.arrow.down.right")
+                        }.buttonStyle(.borderedProminent)
+                        if main && draft==nil && raw?.isMesh==true {
+                            Button("重建现有扫描",action:rebuildCurrent).buttonStyle(.bordered).disabled(rebuilding || busy)
                         }
                     }
-                } else if !main {
-                    Text("独立坐标预览 · 未完成与主模型的配准").font(.caption).foregroundStyle(.orange)
-                } else {
-                    Text("应用轴向量具约束后的预览 · 请在原始坐标层记录新标注").font(.caption)
                 }
             }
         }
@@ -458,7 +465,7 @@ struct FieldProjectView: View {
     private func commitCapture(_ result: FieldCaptureResult) {
         guard let project else { return }
         let store = store
-        performUpdate {
+        performUpdate(rebuildChangedGeometry:true) {
             try FieldScene.integrate(result, into: project, store: store)
         }
     }
@@ -466,7 +473,7 @@ struct FieldProjectView: View {
     private func recoverAsMain(_ map: FieldSubmap) {
         guard let project else { return }
         let store = store
-        performUpdate {
+        performUpdate(rebuildChangedGeometry:true) {
             let recovered = try FieldScene.submap(map.id, project: project.id, store: store)
             let anchors = try store.recoveredAnchors(project: project.id, submap: map.id)
             let report = FieldCaptureResult(submap: map, mesh: recovered.0, cloud: recovered.1, anchors: anchors,
@@ -489,12 +496,14 @@ struct FieldProjectView: View {
                 guard let mesh = pair.0 ?? pair.1 else { throw RoomError.invalid("此子图已保存帧，但没有可恢复的网格检查点。") }
                 isolatedModel = mesh
                 selectedSubmap = map.id
-                layer = mesh.isMesh ? .mesh : .points
+                viewerFocus = .raw
+                viewerOpen = true
             } catch { message = error.localizedDescription }
         }
     }
 
-    private func performUpdate(_ run: @escaping @Sendable () throws -> String?) {
+    private func performUpdate(rebuildChangedGeometry: Bool = false, _ run: @escaping @Sendable () throws -> String?) {
+        let baseRevision=project?.geometryRevision
         busy = true
         Task {
             do {
@@ -505,11 +514,58 @@ struct FieldProjectView: View {
                 clearCorrection()
                 exported = nil
                 pending = []
+                if rebuildChangedGeometry, let project, project.geometryRevision != baseRevision, scene?.mesh?.isMesh == true {
+                    selectedSubmap=nil
+                    isolatedModel=nil
+                    viewerFocus = .preferred
+                    if capture { openAfterCapture=true } else { viewerOpen=true }
+                    await rebuild(project)
+                }
             } catch {
                 await reload()
                 message = error.localizedDescription
             }
             busy = false
+        }
+    }
+
+    private func rebuildCurrent() {
+        guard let project,!rebuilding,!busy else { return }
+        Task { await rebuild(project) }
+    }
+
+    private func rebuild(_ project: FieldProject) async {
+        rebuilding=true
+        defer { rebuilding=false }
+        let store=store
+        do {
+            let reconstruction=try await Task.detached(priority:.userInitiated) {
+                try FieldReconstruction.rebuild(project:project,store:store)
+            }.value
+            await reload()
+            if reconstruction.photo==nil {
+                message="优化几何已保存。需要更多包含匹配深度的照片，才可生成实景纹理。"
+            }
+        } catch {
+            message="原始扫描已保存。重建未完成 · \(error.localizedDescription)"
+        }
+    }
+
+    private func importReconstruction(_ url: URL) {
+        guard let project,!busy,!rebuilding else { return }
+        let store=store
+        Task {
+            busy=true
+            defer { busy=false }
+            do {
+                _=try await Task.detached(priority:.userInitiated) {
+                    try FieldReconstruction.importDraft(url,project:project,store:store)
+                }.value
+                await reload()
+                message=nil
+                viewerFocus = .preferred
+                viewerOpen=true
+            } catch { message=error.localizedDescription }
         }
     }
 
@@ -532,7 +588,8 @@ struct FieldProjectView: View {
                         }
                     }
                 }
-                layer = .objects
+                viewerFocus = .structure
+                viewerOpen=true
             } catch {
                 busy = false
                 message = "房间未满足固定轴向的六面结构条件。\(error.localizedDescription)"
@@ -543,7 +600,7 @@ struct FieldProjectView: View {
     private func clearCorrection() {
         correction = nil
         calibratedMesh = nil
-        if layer == .calibrated { layer = .mesh }
+        if case .corrected = viewerFocus { viewerFocus = .preferred }
     }
 
     private func calculateCorrection(_ project: FieldProject) {
@@ -564,7 +621,7 @@ struct FieldProjectView: View {
                 }.value
                 correction = result.0
                 calibratedMesh = result.1
-                if result.1 != nil { layer = .calibrated; selectedSubmap = nil; message = nil }
+                if result.1 != nil { viewerFocus = .corrected; selectedSubmap = nil; message = nil; viewerOpen=true }
                 else { message = "校正约束相互冲突，请复核测量基准和读数。" }
             } catch { message = error.localizedDescription }
         }

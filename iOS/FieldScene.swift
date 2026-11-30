@@ -9,19 +9,31 @@ struct FieldScene: Sendable {
     let submaps: [FieldSubmap]
     let fit: RoomResult?
     let coverage: FieldCoverage
+    let reconstruction: FieldReconstruction?
+    let reconstructionError: String?
 
     static func load(_ project: FieldProject, store: FieldStore) throws -> FieldScene {
         let mesh = try project.geometryPath.map { try store.mesh(at: $0, project: project.id) }
         let cloud = try project.cloudPath.map { try store.mesh(at: $0, project: project.id) }
         let submaps = try store.submaps(project.id)
         let source = cloud ?? mesh
+        let reconstructed: FieldReconstruction?
+        let reconstructionError: String?
+        do {
+            reconstructed = try FieldReconstruction.load(project: project, store: store)
+            reconstructionError = nil
+        } catch {
+            reconstructed = nil
+            reconstructionError = error.localizedDescription
+        }
         let fit = source.flatMap { model -> RoomResult? in
             let step = max(1, (model.vertices.count + 79_999) / 80_000)
             let subset = stride(from: 0, to: model.vertices.count, by: step).map { model.vertices[$0] }
             return try? RoomFit.fit(subset)
         }
         return FieldScene(mesh: mesh, cloud: cloud, submaps: submaps, fit: fit,
-                          coverage: FieldCoverage(model: source, fit: fit, submaps: submaps))
+                          coverage: FieldCoverage(model: source, fit: fit, submaps: submaps),
+                          reconstruction: reconstructed, reconstructionError: reconstructionError)
     }
 
     static func submap(_ id: String, project: String, store: FieldStore) throws -> (SurfaceModel?, SurfaceModel?) {

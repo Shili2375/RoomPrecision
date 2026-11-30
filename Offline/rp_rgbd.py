@@ -39,7 +39,7 @@ def _payload(root, name, length=None, maximum=24*1024**2):
     return path.read_bytes()
 
 
-def load_submap(path, requested=None, max_frames=90, *, subpixel=False):
+def load_submap(path, requested=None, max_frames=90, *, subpixel=False, keep_color=False):
     if subpixel:
         from refine import vision_thumbnail
     require(2 <= max_frames <= 180, "RGB-D frame limit must be 2–180")
@@ -112,18 +112,26 @@ def load_submap(path, requested=None, max_frames=90, *, subpixel=False):
             require(isinstance(k, list) and len(k) == 4 and all(type(v) in (float, int) and isfinite(v) for v in k)
                     and min(k[:2]) > 0, "invalid camera intrinsics")
             intrinsics = np.array([[k[0], 0, k[2]], [0, k[1], k[3]], [0, 0, 1]], dtype=float)
-            kp, desc, vision_gray = [], None, None
+            kp, desc, vision_gray, rgba = [], None, None, None
             if f.get("photo"):
-                require(f["imageKind"] == "rgbd_sensor", "high-resolution still cannot use a nearby frame's depth")
+                require(f["imageKind"] in ("rgbd_sensor", "manual_rgbd_sensor", "high_resolution_rgbd"),
+                        "a still cannot use a nearby frame's depth")
                 jpeg = _payload(root, f["photo"])
                 require(image_header(jpeg) == (w, h), "JPEG dimensions differ from matching intrinsics")
-                image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_GRAYSCALE | cv2.IMREAD_IGNORE_ORIENTATION)
-                require(image is not None and image.shape == (h, w), "invalid RGB image")
+                flags = cv2.IMREAD_COLOR if keep_color else cv2.IMREAD_GRAYSCALE
+                image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), flags | cv2.IMREAD_IGNORE_ORIENTATION)
+                require(image is not None and image.shape[:2] == (h, w), "invalid RGB image")
+                if keep_color:
+                    scale = min(1., 720/max(w, h))
+                    rgb = cv2.resize(image, (max(2, round(w*scale)), max(2, round(h*scale))),
+                                     interpolation=cv2.INTER_AREA) if scale < 1 else image
+                    rgba = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGBA)
+                    image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                 kp, desc = orb.detectAndCompute(image, None)
                 if subpixel:
                     vision_gray = vision_thumbnail(image)
             frames.append(dict(depth=depth, K=intrinsics, pose=prior, keypoints=kp, desc=desc, width=w, height=h,
-                               visionGray=vision_gray))
+                               visionGray=vision_gray, rgba=rgba))
         return frames, dict(sourceManifestHash=fingerprint, submapId=requested, originalDepthFrames=len(records),
                             coordinateSpace="project" if transform is not None else "isolated_submap",
                             rgbFrames=sum(f["desc"] is not None for f in frames))
