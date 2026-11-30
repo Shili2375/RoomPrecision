@@ -36,6 +36,7 @@ targets:
     sources:
       - Tests/ReconstructionPersistenceTests
       - iOS/FieldReconstruction.swift
+      - iOS/ModelPanel.swift
     dependencies:
       - package: RoomPrecision
         product: RoomCore

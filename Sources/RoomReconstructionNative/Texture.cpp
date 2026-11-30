@@ -1,5 +1,6 @@
 #include "Reconstruction.hpp"
 #include "vendor/xatlas.h"
+#include <bitset>
 #include <memory>
 
 namespace rp {
@@ -251,13 +252,23 @@ Texture bake(const Mesh &mesh, std::vector<Frame> &frames, uint32_t resolution, 
             neighbors[j]=e.count==2 && std::abs(dot(info[other].normal,s.normal))>.92f ? other : index;
         }
         uint32_t inside=0, observed=0;
+        // A TSDF triangle can cover part of a texel without touching its
+        // center. Test four positions against the actual triangle and depth.
+        const uint32_t chart=uint32_t(mapped.vertexArray[mapped.indexArray[k*3]].chartIndex);
+        constexpr UV offsets[]={{.25f,.25f},{.75f,.25f},{.25f,.75f},{.75f,.75f}};
         for(int y=top;y<=bottom;++y) for(int x=left;x<=right;++x) {
-            const UV p{float(x)+.5f,float(y)+.5f};
+          const size_t pixel=size_t(y)*w+x;
+          if (atlas->image && (atlas->image[pixel] & (xatlas::kImageHasChartIndexBit | xatlas::kImageChartIndexMask))
+                                != (chart | xatlas::kImageHasChartIndexBit)) continue;
+          for(int sample=0;sample<4;++sample) {
+            const UV p{float(x)+offsets[sample].x,float(y)+offsets[sample].y};
             float bary[]={signedArea(a[1],a[2],p)/area,signedArea(a[2],a[0],p)/area,0};
             bary[2]=1-bary[0]-bary[1];
             const auto nearest=std::min_element(bary,bary+3);
             if (*nearest<0) continue;
             ++inside;
+            auto &mask=sampled[pixel];
+            if (!(mask & 0x80)) { ++stats.insideTexels; mask|=0x80; }
             Vec point{};
             for(int j=0;j<3;++j) point+=mesh.points[f.v[j]]*bary[j];
             const auto other=neighbors[nearest-bary];
@@ -265,13 +276,19 @@ Texture bake(const Mesh &mesh, std::vector<Frame> &frames, uint32_t resolution, 
             const Vec n=onSeam ? unit(s.normal+info[other].normal*(dot(s.normal,info[other].normal)>0 ? 1.f : -1.f)) : s.normal;
             Vec color;
             if(!colorAt(point,n,views[index],onSeam ? &views[other] : nullptr,frames,color)) continue;
-            const size_t pixel=size_t(y)*w+x;
-            tex.pixels[pixel*4]=srgb(color.x); tex.pixels[pixel*4+1]=srgb(color.y); tex.pixels[pixel*4+2]=srgb(color.z);
-            sampled[pixel]=1;
             ++observed;
+            const uint8_t bit=uint8_t(1u<<sample);
+            if (mask & bit) continue;
+            const unsigned count=unsigned(std::bitset<4>(mask).count());
+            if (!count) ++stats.observedTexels;
+            const uint8_t rgb[]={srgb(color.x),srgb(color.y),srgb(color.z)};
+            for(int channel=0;channel<3;++channel) {
+                auto &value=tex.pixels[pixel*4+channel];
+                value=uint8_t((count*value+rgb[channel]+(count+1)/2)/(count+1));
+            }
+            mask|=bit;
+          }
         }
-        stats.insideTexels+=inside;
-        stats.observedTexels+=observed;
         if(observed) {
             tex.valid[index]=1;
             ++stats.texturedFaces;
@@ -284,6 +301,7 @@ Texture bake(const Mesh &mesh, std::vector<Frame> &frames, uint32_t resolution, 
         missing.status="no_sampled_texels";
         return missing;
     }
+    for(auto &pixel : sampled) pixel=(pixel & 15) != 0;
     fillGutters(tex,*atlas,sampled);
     tex.status="ready";
     return tex;
