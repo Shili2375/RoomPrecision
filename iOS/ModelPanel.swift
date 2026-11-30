@@ -94,6 +94,33 @@ struct ModelPanel:View {
 }
 
 struct ModelViewport:UIViewRepresentable {
+    struct Section: Equatable {
+        let axis: TwinAxis
+        let range: ClosedRange<Double>
+
+        func contains(_ point: Point) -> Bool { range.contains(axis.value(point)) }
+
+        func apply(to material: SCNMaterial) {
+            if material.shaderModifiers == nil { material.shaderModifiers = [.fragment: Self.shader] }
+            let index = TwinAxis.allCases.firstIndex(of: axis) ?? 0
+            material.setValue(Float(index), forKey: "sectionAxis")
+            material.setValue(Float(range.lowerBound), forKey: "sectionLower")
+            material.setValue(Float(range.upperBound), forKey: "sectionUpper")
+        }
+
+        // Clip rendered fragments in project space without rewriting faces or UVs.
+        private static let shader = """
+        #pragma arguments
+        float sectionAxis;
+        float sectionLower;
+        float sectionUpper;
+        #pragma body
+        float3 world = (scn_frame.inverseViewTransform * float4(_surface.position, 1.0)).xyz;
+        float coordinate = world[int(sectionAxis)];
+        if (coordinate < sectionLower || coordinate > sectionUpper) { discard_fragment(); }
+        """
+    }
+
     let model:SurfaceModel
     let mode:ModelMode
     let hideCeiling:Bool
@@ -106,6 +133,9 @@ struct ModelViewport:UIViewRepresentable {
     var gapPoints: [Point] = []
     var onSurfacePick: ((Point, Point?) -> Void)? = nil
     var appearance: ModelAppearance = .diagnostic
+    var framingModel: SurfaceModel? = nil
+    var section: Section? = nil
+    var onBoxPick: ((Int) -> Void)? = nil
 
     func makeCoordinator()->Coordinator {Coordinator(self)}
     func makeUIView(context:Context)->SCNView {
@@ -115,7 +145,16 @@ struct ModelViewport:UIViewRepresentable {
         view.allowsCameraControl=true;view.autoenablesDefaultLighting=false
         let tap=UITapGestureRecognizer(target:context.coordinator,action:#selector(Coordinator.pick(_:)))
         view.addGestureRecognizer(tap)
-        compose(view, context: context, preserveCamera: false)
+        let scene = SCNScene()
+        scene.rootNode.addChildNode(context.coordinator.content)
+        let camera = SCNNode()
+        camera.camera = SCNCamera()
+        scene.rootNode.addChildNode(camera)
+        let ambient=SCNNode();ambient.light=SCNLight();ambient.light?.type = .ambient;ambient.light?.intensity=600;scene.rootNode.addChildNode(ambient)
+        let light=SCNNode();light.light=SCNLight();light.light?.type = .directional;light.light?.intensity=950;light.eulerAngles=SCNVector3(-0.8,0.6,0);scene.rootNode.addChildNode(light)
+        view.scene = scene
+        view.pointOfView = camera
+        aim(view)
         return view
     }
 
@@ -123,61 +162,62 @@ struct ModelViewport:UIViewRepresentable {
         let objectState = boxes.map { box in
             String(describing: box.center.components+box.size.components+[Double(box.classification)])
         }.joined(separator:";")
-        return "\(model.id)-\(mode.rawValue)-\(hideCeiling)-\(showSurface)-\(topDown)-\(appearance.id)-\(objectState)"
+        return "\(showSurface ? geometryKey : "hidden")-\(hideCeiling)-\(objectState)"
     }
 
-    private func compose(_ view: SCNView, context: Context, preserveCamera: Bool) {
-        let previous = view.pointOfView?.worldTransform
-        let target = view.defaultCameraController.target
-        let scale = view.pointOfView?.camera?.orthographicScale
-        let scene=SCNScene()
-        let points=model.vertices.map{p -> SCNVector3 in let q=model.yUp(p);return SCNVector3(Float(q.x),Float(q.y),Float(q.z))}
-        guard let first=points.first else{return}
-        var lo=first,hi=first
-        for p in points {lo=SCNVector3(min(lo.x,p.x),min(lo.y,p.y),min(lo.z,p.z));hi=SCNVector3(max(hi.x,p.x),max(hi.y,p.y),max(hi.z,p.z))}
-        let center=SCNVector3((lo.x+hi.x)/2,(lo.y+hi.y)/2,(lo.z+hi.z)/2)
-        let size=max(0.2,max(hi.x-lo.x,max(hi.y-lo.y,hi.z-lo.z)))
-        let key = "\(model.id)-\(mode.rawValue)-\(hideCeiling)-\(appearance.id)"
-        let geometry: SCNGeometry
-        if let cached = context.coordinator.geometries[key] {
-            geometry = cached
-        } else if case .photo(let photo) = appearance, model.isMesh && mode == .surface {
-            geometry = texturedGeometry(points: points, photo: photo)
-            context.coordinator.remember(key, geometry)
-        } else {
-            geometry = diagnosticGeometry(points: points)
-            context.coordinator.remember(key, geometry)
+    private var geometryKey: String { "\(model.id)-\(mode.rawValue)-\(hideCeiling)-\(appearance.id)" }
+
+    private func updateContent(_ coordinator: Coordinator) {
+        coordinator.content.childNodes.forEach { $0.removeFromParentNode() }
+        if showSurface {
+            let geometry: SCNGeometry
+            if let cached = coordinator.geometries[geometryKey] {
+                geometry = cached
+            } else if case .photo(let photo) = appearance, model.isMesh && mode == .surface {
+                geometry = texturedGeometry(photo: photo)
+                coordinator.remember(geometryKey, geometry)
+            } else {
+                let points = model.vertices.map { p -> SCNVector3 in
+                    let world = model.yUp(p)
+                    return SCNVector3(Float(world.x), Float(world.y), Float(world.z))
+                }
+                geometry = diagnosticGeometry(points: points)
+                coordinator.remember(geometryKey, geometry)
+            }
+            let mesh = SCNNode(geometry: geometry)
+            mesh.categoryBitMask = 1
+            coordinator.content.addChildNode(mesh)
         }
-        let mesh=SCNNode(geometry:geometry);mesh.categoryBitMask=1;mesh.isHidden = !showSurface;scene.rootNode.addChildNode(mesh)
-        for b in boxes where !hideCeiling || b.classification != 3 {
+        for (index, b) in boxes.enumerated() where !hideCeiling || b.classification != 3 {
             let g=SCNBox(width:CGFloat(b.size.x),height:CGFloat(b.size.y),length:CGFloat(b.size.z),chamferRadius:0)
             let m=SCNMaterial();m.diffuse.contents=color(b.classification);m.transparency=showSurface ? 0.42:0.85;m.isDoubleSided=true;g.materials=[m]
-            let n=SCNNode(geometry:g);n.position=SCNVector3(Float(b.center.x),Float(b.center.y),Float(b.center.z));n.categoryBitMask=4;scene.rootNode.addChildNode(n)
+            let n=SCNNode(geometry:g);n.position=SCNVector3(Float(b.center.x),Float(b.center.y),Float(b.center.z));n.categoryBitMask=4
+            n.name = String(index)
+            coordinator.content.addChildNode(n)
         }
-        let camera=SCNNode();camera.camera=SCNCamera();camera.camera?.zNear=0.015;camera.camera?.zFar=Double(size)*24
+        coordinator.renderIdentity = renderIdentity
+    }
+
+    private func aim(_ view: SCNView) {
+        guard let camera = view.pointOfView, let lens = camera.camera else { return }
+        let frame = framingModel ?? model
+        let bounds = TwinAxis.allCases.map { SurfaceInspection.range(of: frame, along: $0) }
+        let middle = bounds.map { Float(($0.upperBound + $0.lowerBound) / 2) }
+        let center = SCNVector3(middle[0], middle[1], middle[2])
+        let size = Float(max(0.2, bounds.map { $0.upperBound - $0.lowerBound }.max() ?? 0))
+        lens.automaticallyAdjustsZRange = false
+        lens.zNear = 0.015
+        lens.zFar = Double(size) * 24
+        lens.usesOrthographicProjection = topDown
         if topDown {
-            camera.camera?.usesOrthographicProjection = true
-            camera.camera?.orthographicScale = Double(size)*1.3
+            lens.orthographicScale = Double(size)*1.3
             camera.position = SCNVector3(center.x, center.y+size*2, center.z+size*0.0001)
         } else {
             camera.position=SCNVector3(center.x+size*0.95,center.y+size*0.85,center.z+size*1.25)
         }
-        camera.look(at:center);scene.rootNode.addChildNode(camera)
-        if preserveCamera, let previous {
-            camera.worldTransform=previous
-            if let scale, topDown { camera.camera?.orthographicScale=scale }
-        }
-        let ambient=SCNNode();ambient.light=SCNLight();ambient.light?.type = .ambient;ambient.light?.intensity=600;scene.rootNode.addChildNode(ambient)
-        let light=SCNNode();light.light=SCNLight();light.light?.type = .directional;light.light?.intensity=950;light.eulerAngles=SCNVector3(-0.8,0.6,0);scene.rootNode.addChildNode(light)
-        view.scene=scene;view.pointOfView=camera;view.defaultCameraController.target=preserveCamera ? target : center
-        context.coordinator.renderIdentity=renderIdentity
-        context.coordinator.topDown=topDown
-        context.coordinator.lastMarkers=[]
-        context.coordinator.lastLineCoordinates=[]
-        context.coordinator.lastGapCoordinates=[]
-        context.coordinator.updateMarkers(view,markers:markers)
-        context.coordinator.updateLines(view, lines: markerLines)
-        context.coordinator.updateGaps(view, gaps: gapPoints)
+        camera.look(at:center)
+        view.defaultCameraController.automaticTarget = false
+        view.defaultCameraController.target=center
     }
 
     private func element(_ indices: [UInt32]) -> SCNGeometryElement {
@@ -185,20 +225,33 @@ struct ModelViewport:UIViewRepresentable {
                            primitiveType:.triangles,primitiveCount:indices.count/3,bytesPerIndex:4)
     }
 
-    private func texturedGeometry(points: [SCNVector3], photo: FieldReconstruction.Photo) -> SCNGeometry {
-        var vertices: [SCNVector3] = [], uv: [CGPoint] = []
+    private func texturedGeometry(photo: FieldReconstruction.Photo) -> SCNGeometry {
+        let faceCount = hideCeiling ? model.triangles.reduce(0) { $0 + ($1.classification == 3 ? 0 : 1) } : model.triangles.count
+        guard faceCount > 0 else { return SCNGeometry() }
+        let corners = faceCount * 3
+        let stride = 5 * MemoryLayout<Float>.stride
+        var attributes = Data(count: corners * stride)
         var mapped: [UInt32] = [], unobserved: [UInt32] = []
-        vertices.reserveCapacity(model.triangles.count*3)
-        uv.reserveCapacity(model.triangles.count*3)
-        for (index, face) in model.triangles.enumerated() {
-            if hideCeiling && face.classification==3 { continue }
-            for (corner, vertex) in [face.a,face.b,face.c].enumerated() {
-                let tile = index*6+corner*2
-                let id = UInt32(vertices.count)
-                if photo.hasPhoto[index] == 1 { mapped.append(id) }
-                else { unobserved.append(id) }
-                vertices.append(points[Int(vertex)])
-                uv.append(CGPoint(x:Double(photo.coordinates[tile]),y:1-Double(photo.coordinates[tile+1])))
+        attributes.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            let values = bytes.bindMemory(to: Float.self)
+            var vertexCount = 0
+            for (index, face) in model.triangles.enumerated() {
+                if hideCeiling && face.classification == 3 { continue }
+                let first = UInt32(vertexCount)
+                for corner in 0..<3 {
+                    let vertex = corner == 0 ? face.a : corner == 1 ? face.b : face.c
+                    let point = model.yUp(model.vertices[Int(vertex)])
+                    let base = 5 * vertexCount
+                    let uv = 6 * index + corner * 2
+                    values[base] = Float(point.x)
+                    values[base+1] = Float(point.y)
+                    values[base+2] = Float(point.z)
+                    values[base+3] = photo.coordinates[uv]
+                    values[base+4] = 1 - photo.coordinates[uv+1]
+                    vertexCount += 1
+                }
+                if photo.hasPhoto[index] == 1 { mapped.append(contentsOf: first..<(first+3)) }
+                else { unobserved.append(contentsOf: first..<(first+3)) }
             }
         }
         var elements: [SCNGeometryElement] = [], materials: [SCNMaterial] = []
@@ -222,8 +275,13 @@ struct ModelViewport:UIViewRepresentable {
             elements.append(element(unobserved))
             materials.append(material)
         }
-        let geometry = SCNGeometry(sources:[SCNGeometrySource(vertices:vertices), SCNGeometrySource(textureCoordinates:uv)],
-                                   elements:elements)
+        let positions = SCNGeometrySource(data: attributes, semantic: .vertex, vectorCount: corners,
+                                          usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
+                                          dataOffset: 0, dataStride: stride)
+        let uvs = SCNGeometrySource(data: attributes, semantic: .texcoord, vectorCount: corners,
+                                    usesFloatComponents: true, componentsPerVector: 2, bytesPerComponent: 4,
+                                    dataOffset: 12, dataStride: stride)
+        let geometry = SCNGeometry(sources: [positions, uvs], elements: elements)
         geometry.materials=materials
         return geometry
     }
@@ -260,10 +318,21 @@ struct ModelViewport:UIViewRepresentable {
         return geometry
     }
     func updateUIView(_ uiView:SCNView,context:Context){
-        context.coordinator.parent=self
-        if context.coordinator.renderIdentity != renderIdentity {
-            compose(uiView, context: context, preserveCamera: context.coordinator.topDown == topDown)
-            return
+        let coordinator = context.coordinator
+        let previous = coordinator.parent
+        coordinator.parent = self
+        let contentChanged = coordinator.renderIdentity != renderIdentity
+        if contentChanged { updateContent(coordinator) }
+        if previous.topDown != topDown { aim(uiView) }
+        if contentChanged || previous.section != section {
+            coordinator.content.enumerateChildNodes { node, _ in
+                node.geometry?.materials.forEach(coordinator.applySection)
+            }
+        }
+        if previous.section != section {
+            (coordinator.markerNodes + coordinator.lineNodes + [coordinator.gapNode].compactMap { $0 }).forEach { node in
+                node.geometry?.materials.forEach(coordinator.applySection)
+            }
         }
         context.coordinator.updateMarkers(uiView,markers:markers)
         context.coordinator.updateLines(uiView, lines: markerLines)
@@ -271,6 +340,7 @@ struct ModelViewport:UIViewRepresentable {
     }
     final class Coordinator:NSObject {
         var parent:ModelViewport
+        let content = SCNNode()
         var markerNodes:[SCNNode]=[]
         var lastMarkers:[Point]=[]
         var lineNodes: [SCNNode] = []
@@ -280,8 +350,12 @@ struct ModelViewport:UIViewRepresentable {
         var geometries: [String: SCNGeometry] = [:]
         var geometryKeys: [String] = []
         var renderIdentity = ""
-        var topDown = false
         init(_ parent:ModelViewport){self.parent=parent}
+
+        func applySection(_ material: SCNMaterial) {
+            if let section = parent.section { section.apply(to: material) }
+            else if material.shaderModifiers != nil { material.shaderModifiers = nil }
+        }
 
         func remember(_ key: String, _ geometry: SCNGeometry) {
             geometries[key] = geometry
@@ -292,21 +366,35 @@ struct ModelViewport:UIViewRepresentable {
         }
 
         @objc func pick(_ g:UITapGestureRecognizer){
-            guard parent.onPick != nil || parent.onSurfacePick != nil, let view=g.view as? SCNView else{return}
+            guard let view=g.view as? SCNView else{return}
+            let p=g.location(in:view)
+            func nearestVisibleHit(category: Int) -> SCNHitTestResult? {
+                view.hitTest(p, options: [.categoryBitMask: category, .backFaceCulling: false,
+                                          .searchMode: SCNHitTestSearchMode.all.rawValue]).filter { hit in
+                    let world = hit.worldCoordinates
+                    return parent.section?.contains(Point(Double(world.x), Double(world.y), Double(world.z))) ?? true
+                }.min { $0.distance < $1.distance }
+            }
+            if let onBoxPick = parent.onBoxPick,
+               let hit = nearestVisibleHit(category: 1 | 4),
+               hit.node.categoryBitMask == 4, let name = hit.node.name, let index = Int(name) {
+                onBoxPick(index)
+                return
+            }
+            guard parent.showSurface, parent.onPick != nil || parent.onSurfacePick != nil else { return }
             func pick(_ point: Point, normal: Point?) {
                 parent.onPick?(point)
                 parent.onSurfacePick?(point, normal)
             }
-            let p=g.location(in:view)
             if parent.model.isMesh && parent.mode != .points {
-                guard let hit=view.hitTest(p,options:[.categoryBitMask:1,.backFaceCulling:false]).first else{return}
+                guard let hit=nearestVisibleHit(category:1) else{return}
                 let q=hit.worldCoordinates,n=hit.worldNormal
                 pick(Point(Double(q.x),Double(q.y),Double(q.z)),normal:Point(Double(n.x),Double(n.y),Double(n.z)).unit)
                 return
             }
             let points=parent.model.vertices,step=max(1,(points.count-1)/30000+1)
             var best:Point?,distance:CGFloat=20,depth:Float=1
-            for i in Swift.stride(from:0,to:points.count,by:step){let q=parent.model.yUp(points[i]),v=view.projectPoint(SCNVector3(Float(q.x),Float(q.y),Float(q.z)));guard v.z>=0,v.z<=1 else{continue};let d=hypot(CGFloat(v.x)-p.x,CGFloat(v.y)-p.y);if d<distance-0.5 || (abs(d-distance)<=0.5 && v.z<depth){best=q;distance=d;depth=v.z}}
+            for i in Swift.stride(from:0,to:points.count,by:step){let q=parent.model.yUp(points[i]);guard parent.section?.contains(q) ?? true else{continue};let v=view.projectPoint(SCNVector3(Float(q.x),Float(q.y),Float(q.z)));guard v.z>=0,v.z<=1 else{continue};let d=hypot(CGFloat(v.x)-p.x,CGFloat(v.y)-p.y);if d<distance-0.5 || (abs(d-distance)<=0.5 && v.z<depth){best=q;distance=d;depth=v.z}}
             if let best { pick(best, normal: nil) }
         }
         func updateLines(_ view: SCNView, lines: [[Point]]) {
@@ -325,6 +413,7 @@ struct ModelViewport:UIViewRepresentable {
                 let material = SCNMaterial()
                 material.diffuse.contents = UIColor.systemYellow
                 material.lightingModel = .constant
+                applySection(material)
                 geometry.materials = [material]
                 let node = SCNNode(geometry: geometry)
                 node.categoryBitMask = 2
@@ -350,6 +439,7 @@ struct ModelViewport:UIViewRepresentable {
             let material = SCNMaterial()
             material.diffuse.contents = UIColor.systemOrange
             material.lightingModel = .constant
+            applySection(material)
             model.materials = [material]
             let node = SCNNode(geometry: model)
             node.categoryBitMask = 2
@@ -360,7 +450,7 @@ struct ModelViewport:UIViewRepresentable {
             if markers.count==lastMarkers.count && zip(markers,lastMarkers).allSatisfy({$0.0.x==$0.1.x && $0.0.y==$0.1.y && $0.0.z==$0.1.z}){return}
             lastMarkers=markers;markerNodes.forEach{$0.removeFromParentNode()};markerNodes=[]
             guard let root=view.scene?.rootNode else{return}
-            for (i,p) in markers.enumerated(){let sphere=SCNSphere(radius:0.025);let m=SCNMaterial();m.diffuse.contents=i==0 ? UIColor.systemOrange:UIColor.systemGreen;m.lightingModel = .constant;sphere.materials=[m];let node=SCNNode(geometry:sphere);node.position=SCNVector3(Float(p.x),Float(p.y),Float(p.z));node.categoryBitMask=2;root.addChildNode(node);markerNodes.append(node)}
+            for (i,p) in markers.enumerated(){let sphere=SCNSphere(radius:0.025);let m=SCNMaterial();m.diffuse.contents=i==0 ? UIColor.systemOrange:UIColor.systemGreen;m.lightingModel = .constant;applySection(m);sphere.materials=[m];let node=SCNNode(geometry:sphere);node.position=SCNVector3(Float(p.x),Float(p.y),Float(p.z));node.categoryBitMask=2;root.addChildNode(node);markerNodes.append(node)}
         }
     }
     private func color(_ c:UInt8)->UIColor {

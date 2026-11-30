@@ -54,6 +54,9 @@ RPR_API int rpr_add_frame(RPRContext *context, const double *pose, const double 
 
 /* Result pointers remain owned by the context until another run or destruction. */
 RPR_API int rpr_run(RPRContext *context, RPRMesh input, uint32_t atlasResolution);
+/* A workstation TSDF already passed display deviation checks. Preserve its
+   vertices and triangles exactly when adding structure and photo assets. */
+RPR_API int rpr_texture_tsdf(RPRContext *context, RPRMesh input, uint32_t atlasResolution);
 RPR_API RPRMesh rpr_surface(const RPRContext *context);
 RPR_API RPRMesh rpr_structure(const RPRContext *context);
 RPR_API RPRTexture rpr_texture(const RPRContext *context);

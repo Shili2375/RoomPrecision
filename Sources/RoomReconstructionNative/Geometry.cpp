@@ -1,5 +1,6 @@
 #include "Reconstruction.hpp"
 #include <numeric>
+#include <stdexcept>
 #include <unordered_set>
 
 namespace rp {
@@ -36,17 +37,35 @@ Mesh removeDegenerate(RPRMesh raw, RPRStats &stats) {
     Mesh mesh;
     mesh.points.reserve(raw.vertexCount);
     mesh.faces.reserve(raw.faceCount);
-    std::unordered_map<Cell,uint32_t,CellHash> grid;
+    std::unordered_map<Cell,std::vector<uint32_t>,CellHash> grid;
     std::vector<uint32_t> remap(raw.vertexCount,unset);
     grid.reserve(raw.vertexCount);
     for (size_t i=0; i<raw.vertexCount; ++i) {
         const Vec p{raw.positions[3*i],raw.positions[3*i+1],raw.positions[3*i+2]};
         if (!finite(p) || std::max({std::abs(p.x),std::abs(p.y),std::abs(p.z)}) > 250) continue;
-        // A welded vertex is an existing observation, with at most 4.9 mm separation.
-        auto entry = grid.emplace(cellOf(p,1/.0028f),uint32_t(mesh.points.size()));
-        remap[i] = entry.first->second;
-        if (entry.second) mesh.points.push_back(p);
-        else ++stats.mergedVertices;
+        // Quantization only indexes candidates. Neighbors across cell boundaries
+        // use the same Euclidean tolerance as points inside the cell.
+        constexpr float radius = .0028f;
+        const Cell home = cellOf(p,1/radius);
+        float closest = radius*radius;
+        uint32_t match = unset;
+        for (int x=-1;x<=1;++x) for (int y=-1;y<=1;++y) for (int z=-1;z<=1;++z) {
+            auto it=grid.find({home.x+x,home.y+y,home.z+z});
+            if (it==grid.end()) continue;
+            for (uint32_t candidate : it->second) {
+                const Vec delta = mesh.points[candidate]-p;
+                const float distance = dot(delta,delta);
+                if (distance < closest || (distance == closest && candidate < match)) {
+                    closest=distance; match=candidate;
+                }
+            }
+        }
+        if (match==unset) {
+            match=uint32_t(mesh.points.size());
+            mesh.points.push_back(p);
+            grid[home].push_back(match);
+        } else ++stats.mergedVertices;
+        remap[i]=match;
     }
     grid.clear();
     std::unordered_map<Cell,uint32_t,CellHash> unique;
@@ -325,6 +344,29 @@ Mesh optimize(RPRMesh raw, const std::vector<Frame> &frames, RPRStats &stats, st
     compact(mesh);
     refineVertices(mesh,frames,meshEdges(mesh),stats);
     repairAndLocateGaps(mesh,frames,stats,gaps);
+    return mesh;
+}
+
+Mesh validatedTSDF(RPRMesh raw, RPRStats &stats, std::vector<Vec> &gaps) {
+    Mesh mesh;
+    mesh.points.reserve(raw.vertexCount);
+    mesh.faces.reserve(raw.faceCount);
+    for (size_t i=0; i<raw.vertexCount; ++i) {
+        const auto p = raw.positions + 3*i;
+        Vec point{p[0],p[1],p[2]};
+        if (!finite(point) || std::max({std::abs(p[0]),std::abs(p[1]),std::abs(p[2])}) > 250)
+            throw std::runtime_error("TSDF coordinate outside the project bounds");
+        mesh.points.push_back(point);
+    }
+    for (size_t i=0; i<raw.faceCount; ++i) {
+        const auto t = raw.indices + 3*i;
+        if (std::max({t[0],t[1],t[2]}) >= raw.vertexCount || t[0]==t[1] || t[1]==t[2] || t[0]==t[2])
+            throw std::runtime_error("Invalid TSDF triangle indices");
+        const uint8_t kind = raw.classes ? raw.classes[i] : 0;
+        mesh.faces.push_back({{t[0],t[1],t[2]},kind});
+    }
+    // With no repair observations this step only records existing boundaries.
+    repairAndLocateGaps(mesh,{},stats,gaps);
     return mesh;
 }
 

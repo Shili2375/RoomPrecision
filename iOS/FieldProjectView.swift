@@ -1,8 +1,19 @@
 import RoomCore
+import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct FieldProjectView: View {
+    let store: FieldStore
+    let id: String
+
+    var body: some View {
+        ProjectWorkspace(store: store, id: id).id(id)
+    }
+}
+
+private struct ProjectWorkspace: View {
+    private static let timings = OSLog(subsystem: "RoomPrecision", category: "FieldViewer")
     private struct Inspection: Identifiable {
         let id = UUID()
         let model: SurfaceModel
@@ -41,12 +52,23 @@ struct FieldProjectView: View {
     @State private var viewerExit: FieldModelWorkspace.Exit = .close
     @State private var openAfterCapture = false
     @State private var rebuilding = false
+    @State private var processing: FieldModelWorkspace.Processing?
+    @State private var activeControl: FieldReconstruction.Control?
+    @State private var stopRequested = false
+    @State private var inProject = false
+    @State private var reloadRequest: UUID?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let message { Text(message).font(.callout).foregroundStyle(.orange) }
                 if busy { ProgressView("正在处理工程…") }
+                if let processing {
+                    HStack {
+                        Text(processing.text).font(.callout)
+                        if canStop { Button("停止", action: stopProcessing) }
+                    }
+                }
                 if let project {
                     capturePanel(project)
                     scenePanel(project)
@@ -59,7 +81,15 @@ struct FieldProjectView: View {
         }
         .navigationTitle(project?.name ?? "现场工程")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await reload() }
+        .onAppear { inProject = true }
+        .onDisappear {
+            if !viewerOpen && !capture && !resultImport && !markEditor && !newDesign && !review &&
+                editingObject == nil && inspection == nil && modelResult == nil {
+                inProject = false
+                stopProcessing()
+            }
+        }
+        .task { _ = await reload() }
         .fullScreenCover(isPresented: $capture, onDismiss: restoreViewerAfterCapture) {
             if let project {
                 FieldCaptureFlow(store: store, project: project, photos: $photos,
@@ -67,7 +97,7 @@ struct FieldProjectView: View {
             }
         }
         .fullScreenCover(isPresented:$viewerOpen,onDismiss:completeViewerExit) {
-            if let project { workspace(project) }
+            if let project, project.id == id { workspace(project).id(project.id + (selectedSubmap ?? "")) }
         }
         .sheet(isPresented: $markEditor, onDismiss: { editingMark = nil }) {
             if let project {
@@ -100,14 +130,18 @@ struct FieldProjectView: View {
     private func workspace(_ project: FieldProject) -> some View {
         let main = selectedSubmap == nil
         let marker = project.anchors.first(where: { $0.id == markedAnchor && $0.state == "bound" })
-        return FieldModelWorkspace(name:project.name,raw:main ? scene?.mesh : isolatedModel,cloud:main ? scene?.cloud : nil,
+        let maps = scene?.submaps ?? []
+        let identity = selectedSubmap.map { "子图 \($0.prefix(8))" } ?? "采集几何 r\(project.geometryRevision)"
+        return FieldModelWorkspace(name:project.name,rawIdentity:identity,raw:main ? scene?.mesh : isolatedModel,cloud:main ? scene?.cloud : nil,
                                    reconstruction:main ? scene?.reconstruction : nil,corrected:main ? calibratedMesh : nil,
                                    objects:main ? project.objects : [], markers:marker.map { [$0.worldM] } ?? [],
-                                   lines:visibleLines(project),fittedGaps:main ? scene?.coverage.unobservedFittedCells ?? [] : [],
-                                   updating:rebuilding,independent:!main,focus:viewerFocus,canRebind:markedAnchor != nil,
+                                   lines:visibleLines(project),coverage:main ? scene?.coverage : nil,
+                                   submaps:main ? maps : maps.filter { $0.id == selectedSubmap },
+                                   processing:main ? processing : nil,cacheError:main ? scene?.reconstructionError : nil,
+                                   busy:busy || rebuilding,independent:!main,focus:viewerFocus,canRebind:markedAnchor != nil,
                                    pending:$pending,finish:{ action in viewerExit=action; viewerOpen=false },
-                                   pick:{ p,n in pick(p,normal:n,project:project) },intersect:{ intersection(in:project) },
-                                   rebuild:rebuildCurrent)
+                                   pick:{ p,n,source in pick(p,normal:n,source:source,project:project) },intersect:{ intersection(in:project) },
+                                   rebuild:rebuildCurrent,stopProcessing:canStop ? stopProcessing : nil)
     }
 
     private func completeViewerExit() {
@@ -120,12 +154,19 @@ struct FieldProjectView: View {
         case .importDraft: resultImport=true
         case .supplement: capture=true
         case .rebind:
-            guard let markedAnchor, let point=pending.first, pending.count==1,
+            guard !busy, !rebuilding, let markedAnchor, let point=pending.first, pending.count==1,
                   let project else { return }
             let object=project.anchors.first(where: { $0.id==markedAnchor })?.objectId
             applyEdit { p in
                 try p.rebindAnchor(markedAnchor,to:point.worldM,normal:point.normal,
                                    object:p.objects.first { $0.id==object })
+                // This selection replaces the original observation as the location evidence.
+                if let index = p.anchors.firstIndex(where: { $0.id == markedAnchor }) {
+                    p.anchors[index].source = point.source
+                    p.anchors[index].evidenceRefs = point.evidenceRefs
+                    p.anchors[index].frameId = point.frameId
+                    p.anchors[index].staticSurvey = point.staticSurvey
+                }
             }
             if message==nil { pending=[] }
         }
@@ -338,18 +379,24 @@ struct FieldProjectView: View {
                 }.buttonStyle(.bordered).disabled(busy)
                 Text("摘要保留尺寸、坐标、对象及结构化设计参数。请核对后分享。").font(.caption).foregroundStyle(.secondary)
                 if let exported { ShareLink(item: exported) { Label("分享已生成工程包", systemImage: "square.and.arrow.up") } }
-                Button("导入 .rpresult") { resultImport = true }.buttonStyle(.bordered).disabled(busy)
+                Button("导入 .rpresult 或 .rprecon") { resultImport = true }.buttonStyle(.bordered).disabled(busy || rebuilding)
                 Button("打开上次验收") { loadLastResult() }.buttonStyle(.bordered).disabled(busy)
                 Text("先用已导出的版本生成模型包，再在本机核对项目、坐标及验收报告。").font(.caption).foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func pick(_ point: Point, normal: Point?, project: FieldProject) {
+    private func pick(_ point: Point, normal: Point?, source: FieldModelWorkspace.PickSource, project: FieldProject) {
         guard pending.count < FieldGeometry.maximumSelection else { message = "先保存当前标注或撤销选点。"; return }
         var anchor = FieldAnchor(worldM: point, normal: normal, submapId: project.mainSubmap,
                                  geometryRevision: project.geometryRevision)
-        anchor.evidenceRefs = project.geometryPath.map { [$0] } ?? []
+        switch source {
+        case .raw: anchor.evidenceRefs = project.geometryPath.map { [$0] } ?? []
+        case .points: anchor.evidenceRefs = project.cloudPath.map { [$0] } ?? []
+        case .reconstructed:
+            // The checkpoint contract has no stable reconstruction asset reference for anchors.
+            anchor.source = "algorithm_fitted"
+        }
         pending.append(anchor)
         message = nil
     }
@@ -399,20 +446,40 @@ struct FieldProjectView: View {
         message = "已生成待确认的参考面交点。"
     }
 
-    private func reload() async {
+    @discardableResult private func reload(expectedGeometry: Int? = nil) async -> Bool {
         let store = store, id = id
+        let request = UUID()
+        reloadRequest = request
+        let timing = OSSignpostID(log: Self.timings)
+        os_signpost(.begin, log: Self.timings, name: "ReloadPreview", signpostID: timing)
+        defer { os_signpost(.end, log: Self.timings, name: "ReloadPreview", signpostID: timing) }
         do {
             let loaded = try await Task.detached(priority: .userInitiated) {
                 let document = try store.load(id)
                 return (document, try FieldScene.load(document, store: store))
             }.value
-            project = loaded.0
+            guard !Task.isCancelled, reloadRequest == request, loaded.0.id == id else { return false }
+            if let expectedGeometry, loaded.0.geometryRevision != expectedGeometry { return false }
+            // Preserve newer local edits made while the same immutable geometry was loading.
+            if let current = project, current.revision > loaded.0.revision {
+                guard current.geometryRevision == loaded.0.geometryRevision else { return false }
+            } else {
+                project = loaded.0
+            }
             scene = loaded.1
-        } catch { message = error.localizedDescription }
+            return true
+        } catch {
+            if !Task.isCancelled, reloadRequest == request { message = error.localizedDescription }
+            return false
+        }
     }
 
     private func applyEdit(preserveReview: Bool = false, _ change: (inout FieldProject) throws -> Void) {
-        guard let original = project, !busy else { return }
+        guard !busy else {
+            message = "工程正在更新。请在完成后保存修改。"
+            return
+        }
+        guard let original = project else { return }
         do {
             var revised = original
             try change(&revised)
@@ -503,70 +570,144 @@ struct FieldProjectView: View {
     }
 
     private func performUpdate(rebuildChangedGeometry: Bool = false, _ run: @escaping @Sendable () throws -> String?) {
-        let baseRevision=project?.geometryRevision
+        guard let original = project, original.id == id, !busy, !rebuilding else { return }
         busy = true
+        if rebuildChangedGeometry { processing = .running("采集完成 · 正在保存原始观测") }
         Task {
+            defer { busy = false }
             do {
-                let notice = try await Task.detached(priority: .userInitiated, operation: run).value
-                await reload()
+                let notice = try await Task.detached(priority: .userInitiated) {
+                    let timing = OSSignpostID(log: Self.timings)
+                    os_signpost(.begin, log: Self.timings, name: "SaveCapture", signpostID: timing)
+                    defer { os_signpost(.end, log: Self.timings, name: "SaveCapture", signpostID: timing) }
+                    return try run()
+                }.value
+                guard inProject, !Task.isCancelled, project?.id == original.id else { return }
+                guard await reload() else {
+                    if rebuildChangedGeometry { processing = .failed("采集已保存 · 预览读取失败") }
+                    return
+                }
                 message = notice
                 previousEdit = nil
                 clearCorrection()
                 exported = nil
                 pending = []
-                if rebuildChangedGeometry, let project, project.geometryRevision != baseRevision, scene?.mesh?.isMesh == true {
-                    selectedSubmap=nil
-                    isolatedModel=nil
-                    viewerFocus = .preferred
-                    if capture { openAfterCapture=true } else { viewerOpen=true }
-                    await rebuild(project)
+                if rebuildChangedGeometry, let project {
+                    if project.geometryRevision != original.geometryRevision {
+                        selectedSubmap=nil
+                        isolatedModel=nil
+                        viewerFocus = .preferred
+                        if capture { openAfterCapture=true } else { viewerOpen=true }
+                        if scene?.mesh?.isMesh == true {
+                            let control = beginProcessing(project)
+                            rebuilding = true
+                            await rebuild(project, control: control)
+                        }
+                        else { processing = .saved("采集已保存 · 原始观测可预览") }
+                    } else {
+                        processing = .saved("采集已保存 · 主工程几何未更新，请检查子图")
+                    }
                 }
             } catch {
+                guard !Task.isCancelled, project?.id == original.id else { return }
                 await reload()
                 message = error.localizedDescription
+                if rebuildChangedGeometry { processing = .failed("采集保存未完成 · \(error.localizedDescription)") }
             }
-            busy = false
         }
     }
 
     private func rebuildCurrent() {
-        guard let project,!rebuilding,!busy else { return }
-        Task { await rebuild(project) }
+        guard let project, !busy, !rebuilding, inProject else { return }
+        let control = beginProcessing(project)
+        rebuilding = true
+        Task { await rebuild(project, control: control) }
     }
 
-    private func rebuild(_ project: FieldProject) async {
-        rebuilding=true
-        defer { rebuilding=false }
+    private var canStop: Bool { activeControl != nil && !stopRequested }
+
+    private func stopProcessing() {
+        guard canStop, let activeControl else { return }
+        activeControl.cancel()
+        stopRequested = true
+        processing = .running("已请求停止 · 等待当前处理步骤结束")
+    }
+
+    private func beginProcessing(_ project: FieldProject) -> FieldReconstruction.Control {
+        let control = FieldReconstruction.Control(projectID: project.id)
+        stopRequested = false
+        activeControl = control
+        return control
+    }
+
+    private func rebuild(_ project: FieldProject, control: FieldReconstruction.Control) async {
+        defer { rebuilding = false; activeControl = nil }
+        if !stopRequested { processing = .running("原始扫描已保存 · 正在处理几何与照片") }
         let store=store
         do {
-            let reconstruction=try await Task.detached(priority:.userInitiated) {
-                try FieldReconstruction.rebuild(project:project,store:store)
+            try await Task.detached(priority:.userInitiated) {
+                let timing = OSSignpostID(log: Self.timings)
+                os_signpost(.begin, log: Self.timings, name: "LocalRebuild", signpostID: timing)
+                defer { os_signpost(.end, log: Self.timings, name: "LocalRebuild", signpostID: timing) }
+                _ = try FieldReconstruction.rebuild(project:project,store:store,control:control)
             }.value
-            await reload()
-            if reconstruction.photo==nil {
-                message="优化几何已保存。需要更多包含匹配深度的照片，才可生成实景纹理。"
-            }
+            guard isCurrent(project) else { return }
+            activeControl = nil
+            await refreshReconstruction(project)
+        } catch is CancellationError {
+            if isCurrent(project) { processing = .cancelled }
         } catch {
-            message="原始扫描已保存。重建未完成 · \(error.localizedDescription)"
+            guard isCurrent(project) else { return }
+            processing = .failed("原始扫描已保存 · 重建未完成。\(error.localizedDescription)")
         }
     }
 
     private func importReconstruction(_ url: URL) {
-        guard let project,!busy,!rebuilding else { return }
+        guard let project, project.id == id, !busy, !rebuilding, inProject else { return }
         let store=store
+        busy=true
+        let control = beginProcessing(project)
+        processing = .running("正在校验外部成果")
         Task {
-            busy=true
-            defer { busy=false }
+            defer { busy=false; activeControl = nil }
             do {
-                _=try await Task.detached(priority:.userInitiated) {
-                    try FieldReconstruction.importDraft(url,project:project,store:store)
+                try await Task.detached(priority:.userInitiated) {
+                    let timing = OSSignpostID(log: Self.timings)
+                    os_signpost(.begin, log: Self.timings, name: "ImportReconstruction", signpostID: timing)
+                    defer { os_signpost(.end, log: Self.timings, name: "ImportReconstruction", signpostID: timing) }
+                    _ = try FieldReconstruction.importDraft(url,project:project,store:store,control:control)
                 }.value
-                await reload()
+                activeControl = nil
+                guard inProject, isCurrent(project), await refreshReconstruction(project) else { return }
                 message=nil
+                selectedSubmap=nil
+                isolatedModel=nil
                 viewerFocus = .preferred
                 viewerOpen=true
-            } catch { message=error.localizedDescription }
+            } catch is CancellationError {
+                if isCurrent(project) { processing = .cancelled }
+            } catch {
+                guard isCurrent(project) else { return }
+                processing = .failed("外部重建未导入。\(error.localizedDescription)")
+            }
         }
+    }
+
+    private func isCurrent(_ snapshot: FieldProject) -> Bool {
+        !Task.isCancelled && snapshot.id == id && project?.id == snapshot.id && project?.geometryRevision == snapshot.geometryRevision
+    }
+
+    @discardableResult private func refreshReconstruction(_ snapshot: FieldProject) async -> Bool {
+        processing = .running("重建已保存 · 正在读取预览")
+        let loaded = await reload(expectedGeometry: snapshot.geometryRevision)
+        guard isCurrent(snapshot) else { return false }
+        guard loaded, let reconstruction = scene?.reconstruction else {
+            let reason = scene?.reconstructionError ?? message ?? "工程中没有可读的重建成果"
+            processing = .failed("重建预览读取失败。\(reason)")
+            return false
+        }
+        processing = .saved(reconstruction.photo == nil ? "优化几何已保存，可预览 · 实景未生成" : "重建已保存，可预览")
+        return true
     }
 
     private func estimateStructure() {

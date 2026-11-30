@@ -5,6 +5,41 @@ import RoomCore
 import UniformTypeIdentifiers
 
 struct FieldReconstruction: @unchecked Sendable {
+    /// Create at request time. A newer request for the project supersedes the old one.
+    final class Control: @unchecked Sendable {
+        fileprivate let id = UUID()
+        private let projectID: String
+        private static let lock = NSLock()
+        private static var latest = [String: UUID]()
+
+        init(projectID: String) {
+            self.projectID = projectID
+            Self.lock.lock()
+            Self.latest[projectID] = id
+            Self.lock.unlock()
+        }
+
+        func cancel() {
+            Self.lock.lock()
+            defer { Self.lock.unlock() }
+            if Self.latest[projectID] == id { Self.latest.removeValue(forKey: projectID) }
+        }
+
+        fileprivate func whileCurrent<T>(_ project: String, _ body: () throws -> T) throws -> T {
+            Self.lock.lock()
+            defer { Self.lock.unlock() }
+            guard project == projectID, Self.latest[projectID] == id else { throw CancellationError() }
+            return try body()
+        }
+    }
+
+    private struct Index: Codable {
+        let generation: UUID
+        let source: String
+        let assets: [String: String]
+        let inputManifestHash: String?
+    }
+    private static let cacheLock = NSLock()
     struct Metadata: Codable, Sendable {
         let schemaVersion: Int
         let projectId: String
@@ -38,29 +73,40 @@ struct FieldReconstruction: @unchecked Sendable {
     let surface: SurfaceModel
     let structure: SurfaceModel?
     let photo: Photo?
-    var id: UUID { surface.id }
+    let id: UUID
 
     static func load(project: FieldProject, store: FieldStore) throws -> Self? {
         let folder = try cache(project: project, store: store)
         let pointer = folder.appendingPathComponent("active.json")
         guard FileManager.default.fileExists(atPath: pointer.path) else { return nil }
-        let active = try FieldStore.readJSON(String.self, from: pointer)
-        guard RPContainer.isID(active) else { throw RoomError.invalid("重建索引无效") }
-        return try read(folder.appendingPathComponent(active), project: project)
+        let source = try sourceDigest(project, store: store)
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let active = try? FieldStore.readJSON(Index.self, from: pointer),
+              active.source == source else { throw RoomError.invalid("重建来源已变化或是旧版缓存，请重新处理或导入") }
+        let root = folder.appendingPathComponent(active.generation.uuidString.lowercased())
+        guard try digests(root) == active.assets else { throw RoomError.invalid("重建缓存完整性检查失败") }
+        return try read(root, project: project, generation: active.generation)
     }
 
-    static func rebuild(project: FieldProject, store: FieldStore) throws -> Self {
+    static func rebuild(project: FieldProject, store: FieldStore, control request: Control? = nil) throws -> Self {
+        let control = request ?? Control(projectID: project.id)
+        defer { control.cancel() }
+        try control.whileCurrent(project.id) {}
         guard let raw = project.geometryPath else { throw RoomError.invalid("当前工程没有可重建的扫描网格") }
         let model = try store.mesh(at: raw, project: project.id)
         guard model.isMesh else { throw RoomError.invalid("当前只有原始点云，请导出 RGB-D 工程以生成外部 TSDF 表面") }
         let inputs = try inputFrames(project: project, store: store)
+        let source = try sourceDigest(project, store: store, inputs: inputs)
         let engine = try SurveyReconstruction()
         for input in inputs {
+            try control.whileCurrent(project.id) {}
             try add(input, to: engine)
         }
         let thermal = ProcessInfo.processInfo.thermalState
         if thermal == .critical { throw RoomError.invalid("设备温度过高，保留原始扫描，冷却后可重新处理") }
         let result = try engine.run(model, atlasResolution: thermal == .serious ? 1024 : 1536)
+        try control.whileCurrent(project.id) {}
         let parent = try cache(project: project, store: store)
         let location = try stage(in: parent)
         defer { try? FileManager.default.removeItem(at: location) }
@@ -80,12 +126,17 @@ struct FieldReconstruction: @unchecked Sendable {
             try texture.hasPhoto.write(to: location.appendingPathComponent("photo_mask.u8"), options: .atomic)
             try writePNG(texture, to: location.appendingPathComponent("atlas.png"))
         }
-        let loaded = try read(location, project: project)
-        try publish(location, in: parent)
+        let loaded = try read(location, project: project, generation: control.id)
+        try publish(location, in: parent, project: project, store: store, source: source,
+                    inputManifestHash: nil, control: control)
         return loaded
     }
 
-    static func importDraft(_ url: URL, project: FieldProject, store: FieldStore) throws -> Self {
+    static func importDraft(_ url: URL, project: FieldProject, store: FieldStore, control request: Control? = nil) throws -> Self {
+        let control = request ?? Control(projectID: project.id)
+        defer { control.cancel() }
+        try control.whileCurrent(project.id) {}
+        let source = try sourceDigest(project, store: store)
         guard url.pathExtension.lowercased() == "rprecon" else { throw RoomError.invalid("请选择 .rprecon 三维重建成果") }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -102,11 +153,12 @@ struct FieldReconstruction: @unchecked Sendable {
             throw RoomError.invalid("重建成果的工程、版本或来源指纹不匹配")
         }
         let asset = extraction.appendingPathComponent("reconstruction", isDirectory: true)
-        let loaded = try read(asset, project: project)
+        let loaded = try read(asset, project: project, generation: control.id)
         guard loaded.metadata.geometrySource == "offline_tsdf" || loaded.metadata.geometrySource == "native_rgbd" else {
             throw RoomError.invalid("重建成果来源不受支持")
         }
-        try publish(asset, in: parent)
+        try publish(asset, in: parent, project: project, store: store, source: source,
+                    inputManifestHash: manifest.inputManifestHash, control: control)
         return loaded
     }
 
@@ -120,21 +172,60 @@ struct FieldReconstruction: @unchecked Sendable {
         return path
     }
 
-    private static func publish(_ draft: URL, in folder: URL) throws {
-        let id = RPContainer.newID()
-        let active = folder.appendingPathComponent("active.json")
-        let old = try? FieldStore.readJSON(String.self, from: active)
-        let destination = folder.appendingPathComponent(id, isDirectory: true)
-        try FileManager.default.moveItem(at: draft, to: destination)
-        do {
-            try FieldStore.writeJSON(id, to: active)
-        } catch {
-            try? FileManager.default.removeItem(at: destination)
-            throw error
+    private static func sourceDigest(_ project: FieldProject, store: FieldStore, inputs: [InputFrame]? = nil) throws -> String {
+        var parts = ["rgbd-v1/selection-v1", project.id, String(project.geometryRevision), project.geometryPath ?? ""]
+        parts.append(try RPContainer.sha256(RPContainer.encoder().encode(project.worldFromCapture)))
+        if let path = project.geometryPath {
+            parts.append(try RPContainer.fileSHA256(store.projectURL(project.id, path)))
         }
-        if let old, RPContainer.isID(old), old != id {
-            // Only replace the previous disposable reconstruction in this geometry revision.
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(old, isDirectory: true))
+        let records = try inputs ?? inputFrames(project: project, store: store)
+        for input in records {
+            let f = input.frame
+            parts.append(contentsOf: [input.submap.id, f.id])
+            parts.append(try RPContainer.sha256(RPContainer.encoder().encode(input.submap.worldFromSubmap)))
+            parts.append(try RPContainer.sha256(RPContainer.encoder().encode(input.submap.calibration)))
+            for name in ["frame.json", "depth.f32", "confidence.u8"] + (input.hasPhoto ? ["photo.jpg"] : []) {
+                let file = input.directory.appendingPathComponent(name)
+                parts.append(FileManager.default.fileExists(atPath: file.path) ? try RPContainer.fileSHA256(file) : "missing")
+            }
+        }
+        return try RPContainer.sha256(RPContainer.encoder().encode(parts))
+    }
+
+    private static func digests(_ directory: URL) throws -> [String: String] {
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        let allowed = Set(["surface.json","surface.ply","structure.ply","atlas.png","uv.f32","photo_mask.u8",
+                           "tsdf-master.ply","tsdf-report.json"])
+        guard Set(names).isSubset(of: allowed) else { throw RoomError.invalid("重建资产清单包含未知文件") }
+        var hashes = [String: String]()
+        for name in names { hashes[name] = try RPContainer.fileSHA256(directory.appendingPathComponent(name)) }
+        return hashes
+    }
+
+    private static func publish(_ draft: URL, in folder: URL, project: FieldProject, store: FieldStore,
+                                source: String, inputManifestHash: String?, control: Control) throws {
+        let index = Index(generation: control.id, source: source, assets: try digests(draft), inputManifestHash: inputManifestHash)
+        guard try sourceDigest(project, store: store) == source else { throw RoomError.invalid("处理期间采集来源已变化") }
+        let active = folder.appendingPathComponent("active.json")
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        let old = try? FieldStore.readJSON(Index.self, from: active)
+        let destination = folder.appendingPathComponent(control.id.uuidString.lowercased(), isDirectory: true)
+        try control.whileCurrent(project.id) {
+            let current = try store.load(project.id)
+            guard current.geometryRevision == project.geometryRevision, current.geometryPath == project.geometryPath,
+                  inputManifestHash == nil || current.revision == project.revision else {
+                throw RoomError.invalid("工程版本已变化，请重新处理或导入")
+            }
+            try FileManager.default.moveItem(at: draft, to: destination)
+            do { try FieldStore.writeJSON(index, to: active) }
+            catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
+        }
+        if let old, old.generation != index.generation {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(old.generation.uuidString.lowercased()))
         }
     }
 
@@ -219,7 +310,7 @@ struct FieldReconstruction: @unchecked Sendable {
         guard CGImageDestinationFinalize(destination) else { throw RoomError.invalid("照片纹理图集未能保存") }
     }
 
-    private static func read(_ root: URL, project: FieldProject) throws -> Self {
+    private static func read(_ root: URL, project: FieldProject, generation: UUID) throws -> Self {
         let meta = try FieldStore.readJSON(Metadata.self, from: root.appendingPathComponent("surface.json"))
         guard meta.schemaVersion == 1, meta.projectId == project.id, meta.geometryRevision == project.geometryRevision,
               meta.geometryPath == project.geometryPath, meta.openBoundaries.count <= 1200, meta.candidates.count <= 150,
@@ -232,6 +323,15 @@ struct FieldReconstruction: @unchecked Sendable {
         let structure = FileManager.default.fileExists(atPath: structurePath.path)
             ? try FieldStore.decodeMesh(bounded(structurePath, max: 42*RPContainer.block)) : nil
         let photo: Photo?
+        let textureFiles = ["uv.f32","photo_mask.u8","atlas.png"].filter {
+            FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path)
+        }
+        guard (meta.textureWidth == nil) == (meta.textureHeight == nil),
+              meta.textureWidth == nil ? textureFiles.isEmpty : textureFiles.count == 3,
+              (meta.metrics.texturedFaces > 0) == (meta.textureWidth != nil),
+              meta.metrics.structuralFaces == (structure?.triangles.count ?? 0) else {
+            throw RoomError.invalid("结构或照片纹理的文件与声明不一致")
+        }
         if let w=meta.textureWidth, let h=meta.textureHeight {
             guard (1...2048).contains(w), (1...2048).contains(h) else { throw RoomError.invalid("纹理图集超出容量") }
             let facets=surface.triangles.count
@@ -251,7 +351,7 @@ struct FieldReconstruction: @unchecked Sendable {
             }
             photo = Photo(coordinates: coordinates,hasPhoto: mask,image: image)
         } else { photo = nil }
-        return Self(metadata: meta,surface: surface,structure: structure,photo: photo)
+        return Self(metadata: meta,surface: surface,structure: structure,photo: photo,id: generation)
     }
 
     private static func bounded(_ url: URL, max: Int) throws -> Data {

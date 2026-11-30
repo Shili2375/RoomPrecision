@@ -14,7 +14,7 @@ from scipy.spatial import cKDTree
 
 from colorize import FACE, read_mesh
 from refine import observations, optimize
-from rp_package import contents, json_bytes, read_json, require, write_package
+from rp_package import contents, json_bytes, read_json, require, safe_path, write_package
 from rp_rgbd import AXIS, load_submap
 from rp_tsdf import fuse, preview_geometry
 
@@ -64,7 +64,8 @@ def _load_library(path):
         ("error", c.c_char_p, [c.c_void_p]),
         ("add_frame", c.c_int, [c.c_void_p, DOUBLES, DOUBLES, c.c_uint32, c.c_uint32,
                               FLOATS, BYTES, c.c_uint32, c.c_uint32, BYTES, c.c_uint32, c.c_uint32]),
-        ("run", c.c_int, [c.c_void_p, Mesh, c.c_uint32]), ("surface", Mesh, [c.c_void_p]),
+        ("run", c.c_int, [c.c_void_p, Mesh, c.c_uint32]), ("texture_tsdf", c.c_int, [c.c_void_p, Mesh, c.c_uint32]),
+        ("surface", Mesh, [c.c_void_p]),
         ("structure", Mesh, [c.c_void_p]), ("texture", Texture, [c.c_void_p]), ("stats", Metrics, [c.c_void_p]),
         ("gaps", FLOATS, [c.c_void_p, c.POINTER(c.c_size_t)]),
         ("instances", c.POINTER(Instance), [c.c_void_p, c.POINTER(c.c_size_t)]),
@@ -86,15 +87,15 @@ def _mesh(view):
             _array(view.classes, (view.faceCount,)))
 
 
-def reconstruct(library_path, vertices, faces, classes, frames, poses=None, resolution=1536):
+def reconstruct(library_path, vertices, faces, classes, frames, poses=None, resolution=1536, *, tsdf=False):
     library = _load_library(library_path)
-    context = library.rpr_create()
-    require(bool(context), "cannot allocate reconstruction context")
     xyz = np.ascontiguousarray(vertices, dtype=np.float32)
     faces = np.ascontiguousarray(faces, dtype=np.uint32)
     labels = np.ascontiguousarray(classes, dtype=np.uint8)
     require(xyz.ndim == faces.ndim == 2 and xyz.shape[1] == faces.shape[1] == 3 and len(labels) == len(faces),
             "invalid vertex, triangle or category arrays")
+    context = library.rpr_create()
+    require(bool(context), "cannot allocate reconstruction context")
     try:
         if poses is None:
             poses = [frame["pose"] for frame in frames]
@@ -117,8 +118,12 @@ def reconstruct(library_path, vertices, faces, classes, frames, poses=None, reso
             require(result == 1, library.rpr_error(context).decode())
         input_mesh = Mesh(xyz.ctypes.data_as(FLOATS), faces.ctypes.data_as(INDICES), labels.ctypes.data_as(BYTES),
                           len(xyz), len(faces))
-        require(library.rpr_run(context, input_mesh, resolution) == 1, library.rpr_error(context).decode())
+        run = library.rpr_texture_tsdf if tsdf else library.rpr_run
+        require(run(context, input_mesh, resolution) == 1, library.rpr_error(context).decode())
         surface, structure = _mesh(library.rpr_surface(context)), _mesh(library.rpr_structure(context))
+        if tsdf:
+            require(np.array_equal(surface[0], xyz) and np.array_equal(surface[1], faces),
+                    "TSDF geometry changed during texture baking")
         raw_metrics = library.rpr_stats(context)
         metrics = {name: getattr(raw_metrics,name) for name, _ in Metrics._fields_}
         size = c.c_size_t()
@@ -204,26 +209,35 @@ def main():
             project = read_json(root / "field/project.json")
             require(project["id"] == manifest["projectId"] and project["revision"] == manifest["captureRevision"],
                     "capture identity or revision mismatch")
-            raw = read_mesh(root / project["geometryPath"]) if project.get("geometryPath") else None
+            raw = read_mesh(root / safe_path(project["geometryPath"])) if project.get("geometryPath") else None
             poses, edges, counts = observations(frames,args.poses,subpixel=args.poses=="joint")
             refined, _ = optimize(poses,edges)
+            directory = Path(tmp)
+            assets = directory / "reconstruction"
+            assets.mkdir()
             if args.surface == "tsdf":
-                vertices, faces, _ = fuse(frames,refined,args.voxel_mm/1000)
+                vertices, faces, report = fuse(frames,refined,args.voxel_mm/1000)
+                require(report["voxelM"] == report["requestedVoxelM"],
+                        "requested voxel resolution exceeds the TSDF block budget")
+                write_mesh(assets/"tsdf-master.ply", (vertices, faces, _classify(vertices,faces,raw)))
                 if len(faces)>450000:
-                    reduced, _ = preview_geometry(vertices,faces,450000,.012)
-                    require(reduced is not None, "surface exceeds the texture budget; use a larger voxel size")
+                    reduced, preview = preview_geometry(vertices,faces,450000,.012)
+                    report["preview"] = preview
+                    require(reduced is not None, f"texture preview rejected: {preview}")
                     vertices, faces = reduced
+                report.update(inputs, poseMethod=args.poses, atlasResolution=args.atlas,
+                              absoluteAccuracy="UNKNOWN")
+                (assets/"tsdf-report.json").write_bytes(json_bytes(report))
                 classes = _classify(vertices,faces,raw)
             else:
                 require(raw is not None and len(raw[1])>0,"the survey surface is missing")
                 vertices, mesh_faces = raw
                 faces, classes = mesh_faces["ids"], mesh_faces["class"]
                 refined = poses
-            directory = Path(tmp)
             library = args.library or build_native(directory)
-            result = reconstruct(library,vertices,faces,classes,frames,refined,resolution=args.atlas)
-            assets = directory / "reconstruction"
-            assets.mkdir()
+            result = reconstruct(library,vertices,faces,classes,frames,refined,resolution=args.atlas,tsdf=args.surface=="tsdf")
+            if args.atlas and any(frame.get("rgba") is not None for frame in frames):
+                require(result["rgba"] is not None, "photo inputs produced no supported atlas; previous output preserved")
             meta = draft_files(assets,result,project,"offline_tsdf" if args.surface=="tsdf" else "native_rgbd")
             tools = {"reconstruction": "RoomPrecision native RGB-D v1", "uv": "xatlas f700c779",
                      "pose": f"{args.poses if args.surface=='tsdf' else 'prior'} ({counts['visual']} visual candidate edges)"}

@@ -131,7 +131,18 @@ def preview_geometry(vertices, faces, target_triangles, max_deviation_m):
     reverse = _distance_stats(o3d, _surface_samples(points, triangles), source)
     report.update(sourceToPreview=direct, previewToSource=reverse)
     if max(direct["maxMM"], reverse["maxMM"]) > report["limitMM"]:
-        return None, dict(report, state="deviation_exceeded")
+        from rp_decimate import bounded_preview
+        candidate = bounded_preview(vertices, faces, target_triangles, max_deviation_m)
+        if candidate is None:
+            return None, dict(report, state="deviation_exceeded")
+        points, triangles = candidate
+        bounded = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(points), o3d.utility.Vector3iVector(triangles))
+        report["rejectedQuadric"] = dict(sourceToPreview=direct, previewToSource=reverse)
+        report.update(method="bounded_edge_contraction", candidateTriangles=len(triangles),
+                      sourceToPreview=_distance_stats(o3d, _surface_samples(vertices, faces), bounded),
+                      previewToSource=_distance_stats(o3d, _surface_samples(points, triangles), source))
+        if max(report[key]["maxMM"] for key in ("sourceToPreview", "previewToSource")) > report["limitMM"]:
+            return None, dict(report, state="deviation_exceeded")
     return (points.copy(), triangles.copy()), dict(report, state="draft")
 
 

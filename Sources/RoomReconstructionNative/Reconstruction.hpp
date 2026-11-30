@@ -103,6 +103,7 @@ struct Texture {
 };
 
 Mesh optimize(RPRMesh raw, const std::vector<Frame> &frames, RPRStats &stats, std::vector<Vec> &gaps);
+Mesh validatedTSDF(RPRMesh raw, RPRStats &stats, std::vector<Vec> &gaps);
 Mesh extractStructure(const Mesh &mesh, std::vector<RPRInstance> &instances);
 Texture bake(const Mesh &mesh, std::vector<Frame> &frames, uint32_t resolution, RPRStats &stats);
 

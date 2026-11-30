@@ -150,7 +150,7 @@ int rpr_add_frame(RPRContext *c, const double *pose, const double *k, uint32_t i
     }
 }
 
-int rpr_run(RPRContext *c, RPRMesh raw, uint32_t resolution) {
+static int process(RPRContext *c, RPRMesh raw, uint32_t resolution, bool tsdf) {
     if (!c) return 0;
     try {
         if (!raw.positions || !raw.indices || !raw.vertexCount || raw.vertexCount > 1000000 ||
@@ -167,7 +167,7 @@ int rpr_run(RPRContext *c, RPRMesh raw, uint32_t resolution) {
         c->instances.clear();
         c->texture = {};
         std::vector<Vec> gaps;
-        const Mesh mesh = optimize(raw,c->frames,c->stats,gaps);
+        const Mesh mesh = tsdf ? validatedTSDF(raw,c->stats,gaps) : optimize(raw,c->frames,c->stats,gaps);
         if (mesh.faces.empty()) throw std::runtime_error("No supported triangle surface remained");
         c->surface.assign(mesh);
         const Mesh structure = extractStructure(mesh,c->instances);
@@ -182,6 +182,9 @@ int rpr_run(RPRContext *c, RPRMesh raw, uint32_t resolution) {
         return 0;
     }
 }
+
+int rpr_run(RPRContext *c, RPRMesh raw, uint32_t resolution) { return process(c,raw,resolution,false); }
+int rpr_texture_tsdf(RPRContext *c, RPRMesh raw, uint32_t resolution) { return process(c,raw,resolution,true); }
 
 RPRMesh rpr_surface(const RPRContext *c) { return c ? c->surface.view() : RPRMesh{}; }
 RPRMesh rpr_structure(const RPRContext *c) { return c ? c->structure.view() : RPRMesh{}; }
