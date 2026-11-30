@@ -100,6 +100,7 @@ struct Texture {
     std::vector<float> uv;
     std::vector<uint8_t> valid, pixels;
     uint32_t width = 0, height = 0;
+    const char *status = "not_requested";
 };
 
 Mesh optimize(RPRMesh raw, const std::vector<Frame> &frames, RPRStats &stats, std::vector<Vec> &gaps);

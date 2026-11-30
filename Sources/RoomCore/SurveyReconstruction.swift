@@ -6,8 +6,10 @@ public struct ReconstructionMetrics: Codable, Sendable {
     public let reorientedFaces, adjustedVertices, repairFaces, openEdges, structuralFaces, instances: Int
     public let depthFrames, photoFrames, texturedFaces, observedTexels, insideTexels: Int
     public let maxAdjustmentM, texturedAreaFraction, exposureMin, exposureMax: Double
+    public let textureStatus: String?
 
-    init(_ value: RPRStats) {
+    init(_ value: RPRStats, textureStatus: String?) {
+        self.textureStatus = textureStatus
         inputFaces = Int(value.inputFaces)
         mergedVertices = Int(value.mergedVertices)
         invalidFaces = Int(value.invalidFaces)
@@ -162,7 +164,8 @@ public final class SurveyReconstruction {
             }
         } ?? []
         return ReconstructionOutput(surface: model, structure: structure, texture: texture, candidates: candidates,
-                                    openBoundaries: points, metrics: ReconstructionMetrics(rpr_stats(context)))
+                                    openBoundaries: points, metrics: ReconstructionMetrics(rpr_stats(context),
+                                        textureStatus: rpr_texture_status(context).map { String(cString: $0) }))
     }
 
     private func error() -> RoomError {

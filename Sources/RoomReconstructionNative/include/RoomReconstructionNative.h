@@ -60,6 +60,8 @@ RPR_API int rpr_texture_tsdf(RPRContext *context, RPRMesh input, uint32_t atlasR
 RPR_API RPRMesh rpr_surface(const RPRContext *context);
 RPR_API RPRMesh rpr_structure(const RPRContext *context);
 RPR_API RPRTexture rpr_texture(const RPRContext *context);
+/* Static, non-owning status for the most recent successful run. */
+RPR_API const char *rpr_texture_status(const RPRContext *context);
 RPR_API RPRStats rpr_stats(const RPRContext *context);
 RPR_API const float *rpr_gaps(const RPRContext *context, size_t *count);
 RPR_API const RPRInstance *rpr_instances(const RPRContext *context, size_t *count);

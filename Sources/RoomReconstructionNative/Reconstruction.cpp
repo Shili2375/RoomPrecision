@@ -176,6 +176,7 @@ static int process(RPRContext *c, RPRMesh raw, uint32_t resolution, bool tsdf) {
         c->stats.instances = uint32_t(c->instances.size());
         for (Vec p : gaps) c->gaps.insert(c->gaps.end(),{p.x,p.y,p.z});
         if (resolution && c->stats.photoFrames) c->texture = bake(mesh,c->frames,resolution,c->stats);
+        else if (resolution) c->texture.status = "no_photo_frames";
         return 1;
     } catch (const std::exception &e) {
         c->error = e.what();
@@ -193,6 +194,7 @@ RPRTexture rpr_texture(const RPRContext *c) {
                           c->texture.width,c->texture.height} : RPRTexture{};
 }
 RPRStats rpr_stats(const RPRContext *c) { return c ? c->stats : RPRStats{}; }
+const char *rpr_texture_status(const RPRContext *c) { return c ? c->texture.status : "not_requested"; }
 const float *rpr_gaps(const RPRContext *c, size_t *n) {
     if (n) *n = c ? c->gaps.size()/3 : 0;
     return c ? c->gaps.data() : nullptr;

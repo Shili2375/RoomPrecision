@@ -645,15 +645,15 @@ private struct ProjectWorkspace: View {
         if !stopRequested { processing = .running("原始扫描已保存 · 正在处理几何与照片") }
         let store=store
         do {
-            try await Task.detached(priority:.userInitiated) {
+            let generation = try await Task.detached(priority:.userInitiated) {
                 let timing = OSSignpostID(log: Self.timings)
                 os_signpost(.begin, log: Self.timings, name: "LocalRebuild", signpostID: timing)
                 defer { os_signpost(.end, log: Self.timings, name: "LocalRebuild", signpostID: timing) }
-                _ = try FieldReconstruction.rebuild(project:project,store:store,control:control)
+                return try FieldReconstruction.rebuild(project:project,store:store,control:control).id
             }.value
             guard isCurrent(project) else { return }
             activeControl = nil
-            await refreshReconstruction(project)
+            await refreshReconstruction(project, generation: generation)
         } catch is CancellationError {
             if isCurrent(project) { processing = .cancelled }
         } catch {
@@ -671,14 +671,14 @@ private struct ProjectWorkspace: View {
         Task {
             defer { busy=false; activeControl = nil }
             do {
-                try await Task.detached(priority:.userInitiated) {
+                let generation = try await Task.detached(priority:.userInitiated) {
                     let timing = OSSignpostID(log: Self.timings)
                     os_signpost(.begin, log: Self.timings, name: "ImportReconstruction", signpostID: timing)
                     defer { os_signpost(.end, log: Self.timings, name: "ImportReconstruction", signpostID: timing) }
-                    _ = try FieldReconstruction.importDraft(url,project:project,store:store,control:control)
+                    return try FieldReconstruction.importDraft(url,project:project,store:store,control:control).id
                 }.value
                 activeControl = nil
-                guard inProject, isCurrent(project), await refreshReconstruction(project) else { return }
+                guard inProject, isCurrent(project), await refreshReconstruction(project, generation: generation) else { return }
                 message=nil
                 selectedSubmap=nil
                 isolatedModel=nil
@@ -697,13 +697,17 @@ private struct ProjectWorkspace: View {
         !Task.isCancelled && snapshot.id == id && project?.id == snapshot.id && project?.geometryRevision == snapshot.geometryRevision
     }
 
-    @discardableResult private func refreshReconstruction(_ snapshot: FieldProject) async -> Bool {
+    @discardableResult private func refreshReconstruction(_ snapshot: FieldProject, generation: UUID) async -> Bool {
         processing = .running("重建已保存 · 正在读取预览")
         let loaded = await reload(expectedGeometry: snapshot.geometryRevision)
         guard isCurrent(snapshot) else { return false }
         guard loaded, let reconstruction = scene?.reconstruction else {
             let reason = scene?.reconstructionError ?? message ?? "工程中没有可读的重建成果"
             processing = .failed("重建预览读取失败。\(reason)")
+            return false
+        }
+        guard reconstruction.id == generation else {
+            processing = .saved("此成果已被后续处理取代，已载入当前工程成果")
             return false
         }
         processing = .saved(reconstruction.photo == nil ? "优化几何已保存，可预览 · 实景未生成" : "重建已保存，可预览")

@@ -96,10 +96,12 @@ def load_submap(path, requested=None, max_frames=90, *, subpixel=False, keep_col
             w, h, dw, dh = (f[n] for n in ("width", "height", "depthWidth", "depthHeight"))
             require(all(type(n) is int and 0 < n <= limit for n, limit in zip((w, h, dw, dh), (4096, 4096, 1024, 1024))),
                     "invalid RGB-D dimensions")
-            for name in ("depth", "confidence", "photo"):
-                value = f.get(name)
-                if value is not None:
-                    require(isinstance(value, str) and value.startswith(prefix), "cross-submap frame payload")
+            require(isinstance(f["depth"], str) and f["depth"].startswith(prefix), "cross-submap depth payload")
+            folder = f["depth"][len(prefix):].split("/")[0]
+            require(folder == f["id"] or folder.endswith("-" + f["id"]), "depth frame identity mismatch")
+            for name, filename in (("depth","depth.f32"), ("confidence","confidence.u8"), ("photo","photo.jpg")):
+                if f.get(name) is not None:
+                    require(f[name] == prefix + folder + "/" + filename, "payload belongs to another RGB-D frame")
             pixel_count = dw*dh
             depth = np.frombuffer(_payload(root, f["depth"], pixel_count*4), "<f4").reshape(dh, dw).astype(float)
             confidence = np.frombuffer(_payload(root, f["confidence"], pixel_count), np.uint8).reshape(dh, dw)
@@ -134,4 +136,4 @@ def load_submap(path, requested=None, max_frames=90, *, subpixel=False, keep_col
                                visionGray=vision_gray, rgba=rgba))
         return frames, dict(sourceManifestHash=fingerprint, submapId=requested, originalDepthFrames=len(records),
                             coordinateSpace="project" if transform is not None else "isolated_submap",
-                            rgbFrames=sum(f["desc"] is not None for f in frames))
+                            rgbFrames=sum(records[i].get("photo") is not None for i in select))

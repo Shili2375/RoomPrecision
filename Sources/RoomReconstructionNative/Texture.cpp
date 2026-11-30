@@ -160,7 +160,7 @@ void fillGutters(Texture &tex, const xatlas::Atlas &atlas, std::vector<uint8_t> 
 
 Texture bake(const Mesh &mesh, std::vector<Frame> &frames, uint32_t resolution, RPRStats &stats) {
     Texture tex;
-    if(mesh.faces.size()>650000) return tex;
+    if(mesh.faces.size()>650000) { tex.status="face_budget"; return tex; }
     solveExposure(mesh,frames,stats);
     std::vector<Views> views;
     std::vector<SurfaceInfo> info;
@@ -179,7 +179,7 @@ Texture bake(const Mesh &mesh, std::vector<Frame> &frames, uint32_t resolution, 
             selectedArea+=s.area;
         }
     }
-    if(faces.empty() || selectedArea<1e-6f) return tex;
+    if(faces.empty() || selectedArea<1e-6f) { tex.status="no_visible_surface"; return tex; }
     const std::unique_ptr<xatlas::Atlas,decltype(&xatlas::Destroy)> atlas(xatlas::Create(),xatlas::Destroy);
     xatlas::MeshDecl declaration;
     declaration.vertexPositionData=mesh.points.data();
@@ -188,6 +188,7 @@ Texture bake(const Mesh &mesh, std::vector<Frame> &frames, uint32_t resolution, 
     declaration.indexData=triangles.data();
     declaration.indexCount=uint32_t(triangles.size());
     declaration.indexFormat=xatlas::IndexFormat::UInt32;
+    tex.status="uv_unwrap_failed";
     if (xatlas::AddMesh(atlas.get(),declaration)!=xatlas::AddMeshError::Success) return tex;
     xatlas::ChartOptions charts;
     charts.maxChartArea=6;
@@ -204,7 +205,9 @@ Texture bake(const Mesh &mesh, std::vector<Frame> &frames, uint32_t resolution, 
         if(atlas->atlasCount==1) break;
         options.texelsPerUnit*=.68f;
     }
+    tex.status="atlas_budget";
     if(atlas->atlasCount!=1 || !atlas->width || !atlas->height || atlas->width>resolution || atlas->height>resolution) return tex;
+    tex.status="uv_layout_mismatch";
     const auto &mapped=atlas->meshes[0];
     if(mapped.indexCount!=triangles.size()) return tex;
     for(size_t i=0;i<triangles.size();++i) {
@@ -276,8 +279,13 @@ Texture bake(const Mesh &mesh, std::vector<Frame> &frames, uint32_t resolution, 
         }
     }
     stats.texturedAreaFraction=totalArea>0 ? std::clamp(observedArea/totalArea,0.f,1.f) : 0;
-    if(!stats.texturedFaces) return {};
+    if(!stats.texturedFaces) {
+        Texture missing;
+        missing.status="no_sampled_texels";
+        return missing;
+    }
     fillGutters(tex,*atlas,sampled);
+    tex.status="ready";
     return tex;
 }
 

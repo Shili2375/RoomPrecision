@@ -184,6 +184,18 @@ public struct FieldStore: Sendable {
         return project
     }
 
+    /// Serialize a short derived-asset commit with edits to its source project.
+    public func withCurrentGeometry(_ snapshot: FieldProject, requireProjectRevision: Bool, publish: () throws -> Void) throws {
+        Self.revisionLock.lock()
+        defer { Self.revisionLock.unlock() }
+        let current = try load(snapshot.id)
+        guard current.geometryRevision == snapshot.geometryRevision, current.geometryPath == snapshot.geometryPath,
+              !requireProjectRevision || current.revision == snapshot.revision else {
+            throw RoomError.invalid("工程版本已变化，请重新处理或导入")
+        }
+        try publish()
+    }
+
     public func save(_ project: FieldProject) throws {
         try project.validate()
         Self.revisionLock.lock()

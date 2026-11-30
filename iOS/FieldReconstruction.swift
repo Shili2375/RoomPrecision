@@ -38,6 +38,7 @@ struct FieldReconstruction: @unchecked Sendable {
         let source: String
         let assets: [String: String]
         let inputManifestHash: String?
+        let captureRevision: Int?
     }
     private static let cacheLock = NSLock()
     struct Metadata: Codable, Sendable {
@@ -83,7 +84,10 @@ struct FieldReconstruction: @unchecked Sendable {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         guard let active = try? FieldStore.readJSON(Index.self, from: pointer),
-              active.source == source else { throw RoomError.invalid("重建来源已变化或是旧版缓存，请重新处理或导入") }
+              active.source == source,
+              active.inputManifestHash == nil || active.captureRevision == project.revision else {
+            throw RoomError.invalid("重建来源已变化或是旧版缓存，请重新处理或导入")
+        }
         let root = folder.appendingPathComponent(active.generation.uuidString.lowercased())
         guard try digests(root) == active.assets else { throw RoomError.invalid("重建缓存完整性检查失败") }
         return try read(root, project: project, generation: active.generation)
@@ -204,7 +208,8 @@ struct FieldReconstruction: @unchecked Sendable {
 
     private static func publish(_ draft: URL, in folder: URL, project: FieldProject, store: FieldStore,
                                 source: String, inputManifestHash: String?, control: Control) throws {
-        let index = Index(generation: control.id, source: source, assets: try digests(draft), inputManifestHash: inputManifestHash)
+        let index = Index(generation: control.id, source: source, assets: try digests(draft),
+                          inputManifestHash: inputManifestHash, captureRevision: project.revision)
         guard try sourceDigest(project, store: store) == source else { throw RoomError.invalid("处理期间采集来源已变化") }
         let active = folder.appendingPathComponent("active.json")
         cacheLock.lock()
@@ -212,16 +217,13 @@ struct FieldReconstruction: @unchecked Sendable {
         let old = try? FieldStore.readJSON(Index.self, from: active)
         let destination = folder.appendingPathComponent(control.id.uuidString.lowercased(), isDirectory: true)
         try control.whileCurrent(project.id) {
-            let current = try store.load(project.id)
-            guard current.geometryRevision == project.geometryRevision, current.geometryPath == project.geometryPath,
-                  inputManifestHash == nil || current.revision == project.revision else {
-                throw RoomError.invalid("工程版本已变化，请重新处理或导入")
-            }
-            try FileManager.default.moveItem(at: draft, to: destination)
-            do { try FieldStore.writeJSON(index, to: active) }
-            catch {
-                try? FileManager.default.removeItem(at: destination)
-                throw error
+            try store.withCurrentGeometry(project, requireProjectRevision: inputManifestHash != nil) {
+                try FileManager.default.moveItem(at: draft, to: destination)
+                do { try FieldStore.writeJSON(index, to: active) }
+                catch {
+                    try? FileManager.default.removeItem(at: destination)
+                    throw error
+                }
             }
         }
         if let old, old.generation != index.generation {
@@ -238,6 +240,12 @@ struct FieldReconstruction: @unchecked Sendable {
                       frame.submapId == map.id, let w=frame.depthWidth, let h=frame.depthHeight,
                       (2...512).contains(w), (2...512).contains(h), frame.depth != nil, frame.confidence != nil,
                       RPContainer.rigid(frame.cameraToWorld) else { continue }
+                let relative = "capture/submaps/\(map.id)/frames/\(dir.lastPathComponent)/"
+                guard (dir.lastPathComponent == frame.id || dir.lastPathComponent.hasSuffix("-" + frame.id)),
+                      frame.depth == relative + "depth.f32", frame.confidence == relative + "confidence.u8",
+                      frame.photo == nil || frame.photo == relative + "photo.jpg" else {
+                    throw RoomError.invalid("深度、置信度或照片与帧标识不符")
+                }
                 let paired = ["rgbd_sensor", "manual_rgbd_sensor", "high_resolution_rgbd"].contains(frame.imageKind ?? "")
                 all.append(InputFrame(frame: frame, submap: map, directory: dir, hasPhoto: frame.photo != nil && paired))
             }

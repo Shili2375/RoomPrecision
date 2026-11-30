@@ -142,7 +142,7 @@ struct FieldModelWorkspace: View {
     private func unavailable(_ layer: Layer) -> String? {
         switch layer {
         case .scene where reconstruction?.photo == nil:
-            if reconstruction != nil { return "当前成果无可用照片图集。请补拍带匹配深度的照片后重新处理。" }
+            if let metrics = reconstruction?.metadata.metrics { return textureReason(metrics) }
         case .optimized where reconstruction == nil: break
         case .structure where reconstruction?.structure == nil && structuralObjects.isEmpty: break
         case .raw where raw == nil && cloud == nil: return "此工程尚无已保存的原始扫描。"
@@ -154,6 +154,21 @@ struct FieldModelWorkspace: View {
         if let processing, processing.isFailure { return processing.text }
         if layer == .structure && reconstruction != nil { return "当前重建未提取出可显示的结构或对象。" }
         return "请先处理已保存的原始扫描，或导入匹配的外部重建。"
+    }
+
+    private func textureReason(_ metrics: ReconstructionMetrics) -> String {
+        switch metrics.textureStatus {
+        case "not_requested": return "此次处理未请求照片纹理。请启用纹理重建后重新处理。"
+        case "no_photo_frames": return "没有可用的同帧照片和深度。请补采同帧 RGB-D 后重建。"
+        case "no_visible_surface": return "照片与表面之间缺少可见性支持。请从无遮挡位置补扫目标区域。"
+        case "no_sampled_texels": return "图集采样没有获得有效的照片颜色。请核对照片与对应深度的覆盖范围。"
+        case "face_budget": return "表面三角面数超出纹理处理预算。可将含照片的工程交由工作站处理。"
+        case "atlas_budget": return "纹理无法排入当前图集预算。可将含照片的工程交由工作站处理。"
+        case "uv_unwrap_failed": return "UV 展开失败。请在工作站检查表面并重新生成纹理。"
+        case "uv_layout_mismatch": return "展开后的 UV 与表面布局不匹配。请重新生成并导入匹配的成果。"
+        case "ready": return "成果声明纹理已就绪，但图集当前无法读取。请重新处理或导入完整成果。"
+        default: return "当前成果缺少可读的照片图集，生成原因未知。可查看优化几何或重新处理。"
+        }
     }
 
     var body: some View {
@@ -200,9 +215,9 @@ struct FieldModelWorkspace: View {
                 if showSection { sectionControls }
                 if unavailable(layer) == nil {
                     Text(layerNote)
-                        .font(.caption2.monospacedDigit()).foregroundStyle(.white.opacity(.9))
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.white.opacity(0.9))
                         .padding(.horizontal,12).padding(.vertical,7)
-                        .background(.black.opacity(.65),in:Capsule())
+                        .background(.black.opacity(0.65),in:Capsule())
                 }
                 tools
             }
@@ -402,6 +417,11 @@ struct FieldModelWorkspace: View {
                 if let meta = reconstruction?.metadata {
                     Section(meta.sourceLabel) {
                         LabeledContent("成果版本",value:"几何 r\(meta.geometryRevision) · 格式 v\(meta.schemaVersion)")
+                        if let generation = reconstruction?.id {
+                            LabeledContent("本次成果 ID") {
+                                Text(generation.uuidString.lowercased()).font(.caption.monospaced()).textSelection(.enabled)
+                            }
+                        }
                         LabeledContent("有效深度帧",value:"\(meta.metrics.depthFrames)")
                         LabeledContent("同帧照片",value:"\(meta.metrics.photoFrames)")
                         LabeledContent("移除重复面",value:"\(meta.metrics.duplicateFaces)")
@@ -413,7 +433,7 @@ struct FieldModelWorkspace: View {
                             LabeledContent("有照片支持的优化网格面积",value:meta.metrics.texturedAreaFraction.formatted(.percent.precision(.fractionLength(1))))
                             Text("实景图层的灰色表面待补拍。面积比例以当前优化网格总表面积为分母。")
                         } else {
-                            Text("当前成果无可用照片图集。请补拍带匹配深度的照片，或导出含照片的工程交由工作站处理。")
+                            Text(textureReason(meta.metrics))
                         }
                         LabeledContent("拟合结构面三角形",value:"\(meta.metrics.structuralFaces)")
                         Text("现场精度需用独立量具和真机样本验证。").font(.caption)

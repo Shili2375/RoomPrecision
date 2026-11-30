@@ -40,6 +40,10 @@ python Offline/rebuild_surface.py RoomPrecision.rpscan RoomPrecision.rprecon --l
 
 .rprecon 使用工程容器 v1，成果状态为 UNKNOWN，载荷包含优化 PLY、结构 PLY、RGBA PNG、六个 Float32 UV/三角面、照片覆盖掩码及追踪报告。GPT 的 .rpresult 几何验收仍使用独立流程。项目的重建缓存保存在本机，不随默认 .rpscan 导出照片或纹理。
 
+外部 TSDF 回传包同时保存融合原面 `reconstruction/tsdf-master.ply` 和资源、偏差报告 `reconstruction/tsdf-report.json`。手机查看 `surface.ply`。超过 450,000 面时，先检查二次误差简化候选；双向采样最大距离超出 12 mm 时，再尝试沿已有网格边进行受限收缩，保留开放边界并检查相邻三角面方向。第二个候选须通过同样的面数和双向偏差检查。纹理内核保留通过检查的 TSDF 顶点、索引和顺序，保存端再次核对。现场扫描网格仍运行去重、多帧清理、局部修补和深度微调。未达到指定体素预算、预览偏差或照片图集要求时，工作站保留此前成功的回传包并返回失败原因。
+
+本机 active.json 记录发布代次、来源摘要及逐资产 SHA-256。重开时校验原始几何、选定帧数据、注册变换、校准及派生文件。切换工程或请求停止后，正在进行的同步原生步骤可运行至返回，过时任务无法发布。检查点之前采用字符串索引的实验缓存需要重新处理或重新导入；原始工程与 v1 回传包仍可使用。
+
 ## 核验
 
 真实数据验证使用 Apple 公开的 ARKitScenes 样本，分别渲染原始、优化、实景和结构图层。同一机位上的变化和遮挡效果可用于检查算法。iPhone 的渲染、处理耗时、姿态与照片朝向，以及用户原场景的空洞、家具轮廓与颜色仍须在真机验收。原始数据、图集和房间截图不纳入公开仓库。[Apple ARKitScenes](https://github.com/apple/ARKitScenes)

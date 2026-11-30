@@ -1,5 +1,6 @@
 import Foundation
 import RoomCore
+import UIKit
 import XCTest
 
 final class PersistenceTests: XCTestCase {
@@ -9,14 +10,34 @@ final class PersistenceTests: XCTestCase {
         let store = FieldStore(root: root)
         var p = FieldProject(name: "reconstruction fixture", device: "synthetic", os: "test")
         try store.create(p)
-        let mesh = try SurfaceModel(vertices: [Point(0,0,0),Point(1,0,0),Point(1,1,0),Point(0,1,0)],
+        let journal = try FieldJournal(store: store, project: p.id, calibration: nil)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let jpeg = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64), format: format)
+            .jpegData(withCompressionQuality: 1) { canvas in
+                UIColor.red.setFill()
+                canvas.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            }
+        let depths = Array(repeating: Float(1), count: 4096).withUnsafeBufferPointer { Data(buffer: $0) }
+        for i in 0..<3 {
+            var pose = RPContainer.identity
+            pose[12] = Double(i)*0.04
+            let frame = FieldFrame(submapId: journal.submap.id, timestamp: Double(i), cameraToWorld: pose,
+                                   intrinsics: [46,46,32,32], width: 64, height: 64,
+                                   depthWidth: 64, depthHeight: 64, imageKind: "rgbd_sensor")
+            _ = try journal.append(frame, jpeg: jpeg, depth: depths, confidence: Data(repeating: 2, count: 4096))
+        }
+        journal.submap.worldFromSubmap = RPContainer.identity
+        journal.submap.state = "primary"
+        try journal.writeStatus()
+        let mesh = try SurfaceModel(vertices: [Point(-0.4,-0.4,-1),Point(0.4,-0.4,-1),Point(0.4,0.4,-1),Point(-0.4,0.4,-1)],
                                     triangles: [.init(0,1,2,classification: 1), .init(0,2,3,classification: 1)])
         p.geometryPath = try store.writeGeometry(mesh, project: p.id)
         p.geometryRevision = 1
         p.revision = 1
         try store.save(p)
         let first = try FieldReconstruction.rebuild(project: p, store: store)
-        XCTAssertNil(first.photo)
+        XCTAssertEqual(first.photo?.hasPhoto, Data([1,1]))
         XCTAssertEqual(try FieldReconstruction.load(project: p, store: store)?.id, first.id)
 
         let old = FieldReconstruction.Control(projectID: p.id)
@@ -32,8 +53,14 @@ final class PersistenceTests: XCTestCase {
         let sources = files.map { RPContainer.Source("reconstruction/" + $0, directory.appendingPathComponent($0),
                                                     "application/octet-stream", "reconstruction_asset") }
         let export = root.appendingPathComponent("scan.rpscan")
+        for summary in [false,true] {
+            _ = try store.export(p, to: export, appVersion: "0.6.0", schema: nil, summary: summary,
+                                 includePhotos: false, coverage: nil, fit: nil)
+            let (redacted, _) = try RPContainer.inspect(export)
+            XCTAssertFalse(redacted.files.contains { $0.path.hasPrefix("reconstruction/") || $0.path.hasSuffix(".jpg") })
+        }
         let sourceHash = try store.export(p, to: export, appVersion: "0.6.0", schema: nil, summary: false,
-                                          includePhotos: false, coverage: nil, fit: nil)
+                                          includePhotos: true, coverage: nil, fit: nil)
         let (scan, _) = try RPContainer.inspect(export)
         XCTAssertFalse(scan.files.contains { $0.path.hasPrefix("reconstruction/") })
         var header = RPPackageManifest(kind: "result", projectId: p.id, captureRevision: p.revision,
@@ -49,6 +76,11 @@ final class PersistenceTests: XCTestCase {
         let opened = try destination.importScan(export)
         let imported = try FieldReconstruction.importDraft(result, project: opened, store: destination)
         XCTAssertEqual(try FieldReconstruction.load(project: opened, store: destination)?.id, imported.id)
+        try RPContainer.write(header, sources: sources.filter { !$0.path.hasSuffix("atlas.png") }, to: result)
+        XCTAssertThrowsError(try FieldReconstruction.importDraft(result, project: opened, store: destination))
+        var changed = opened
+        changed.revision += 1
+        XCTAssertThrowsError(try FieldReconstruction.load(project: changed, store: destination))
 
         header.inputManifestHash = String(repeating: "0", count: 64)
         try RPContainer.write(header, sources: sources, to: result)

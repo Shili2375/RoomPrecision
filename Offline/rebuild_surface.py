@@ -59,6 +59,8 @@ def build_native(directory):
 
 def _load_library(path):
     library = c.CDLL(str(path.absolute()))
+    require(hasattr(library, "rpr_texture_tsdf") and hasattr(library, "rpr_texture_status"),
+            "native reconstruction library is outdated; rebuild it from the same checkout")
     signatures = [
         ("create", c.c_void_p, []), ("destroy", None, [c.c_void_p]),
         ("error", c.c_char_p, [c.c_void_p]),
@@ -67,6 +69,7 @@ def _load_library(path):
         ("run", c.c_int, [c.c_void_p, Mesh, c.c_uint32]), ("texture_tsdf", c.c_int, [c.c_void_p, Mesh, c.c_uint32]),
         ("surface", Mesh, [c.c_void_p]),
         ("structure", Mesh, [c.c_void_p]), ("texture", Texture, [c.c_void_p]), ("stats", Metrics, [c.c_void_p]),
+        ("texture_status", c.c_char_p, [c.c_void_p]),
         ("gaps", FLOATS, [c.c_void_p, c.POINTER(c.c_size_t)]),
         ("instances", c.POINTER(Instance), [c.c_void_p, c.POINTER(c.c_size_t)]),
     ]
@@ -99,6 +102,7 @@ def reconstruct(library_path, vertices, faces, classes, frames, poses=None, reso
     try:
         if poses is None:
             poses = [frame["pose"] for frame in frames]
+        require(len(poses) == len(frames), "pose count differs from selected frame count")
         for frame, world in zip(frames, poses):
             depth = np.ascontiguousarray(frame["depth"], dtype=np.float32)
             confidence = np.ascontiguousarray(np.isfinite(depth).astype(np.uint8)*2)
@@ -126,6 +130,7 @@ def reconstruct(library_path, vertices, faces, classes, frames, poses=None, reso
                     "TSDF geometry changed during texture baking")
         raw_metrics = library.rpr_stats(context)
         metrics = {name: getattr(raw_metrics,name) for name, _ in Metrics._fields_}
+        metrics["textureStatus"] = library.rpr_texture_status(context).decode("ascii")
         size = c.c_size_t()
         gaps = library.rpr_gaps(context, c.byref(size))
         boundaries = _array(gaps,(size.value,3)).tolist() if size.value else []
@@ -216,9 +221,7 @@ def main():
             assets = directory / "reconstruction"
             assets.mkdir()
             if args.surface == "tsdf":
-                vertices, faces, report = fuse(frames,refined,args.voxel_mm/1000)
-                require(report["voxelM"] == report["requestedVoxelM"],
-                        "requested voxel resolution exceeds the TSDF block budget")
+                vertices, faces, report = fuse(frames,refined,args.voxel_mm/1000,allow_coarsening=False)
                 write_mesh(assets/"tsdf-master.ply", (vertices, faces, _classify(vertices,faces,raw)))
                 if len(faces)>450000:
                     reduced, preview = preview_geometry(vertices,faces,450000,.012)
@@ -237,7 +240,8 @@ def main():
             library = args.library or build_native(directory)
             result = reconstruct(library,vertices,faces,classes,frames,refined,resolution=args.atlas,tsdf=args.surface=="tsdf")
             if args.atlas and any(frame.get("rgba") is not None for frame in frames):
-                require(result["rgba"] is not None, "photo inputs produced no supported atlas; previous output preserved")
+                require(result["rgba"] is not None,
+                        f"photo atlas unavailable ({result['metrics']['textureStatus']}); previous output preserved")
             meta = draft_files(assets,result,project,"offline_tsdf" if args.surface=="tsdf" else "native_rgbd")
             tools = {"reconstruction": "RoomPrecision native RGB-D v1", "uv": "xatlas f700c779",
                      "pose": f"{args.poses if args.surface=='tsdf' else 'prior'} ({counts['visual']} visual candidate edges)"}
