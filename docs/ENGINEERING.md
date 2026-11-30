@@ -1,4 +1,4 @@
-# RoomPrecision Pro 0.5.2 工程说明
+# RoomPrecision Pro 0.5.3 工程说明
 
 ## 现场工作流
 
@@ -64,6 +64,10 @@ python Offline/refine.py RoomPrecision.rpscan output/refined --mode joint
 python -m pip install -r Offline/requirements-reconstruction.txt
 python Offline/rp_tsdf.py RoomPrecision.rpscan output/tsdf --refined output/refined --voxel-mm 12 --budget-mib 256
 ~~~
+
+要比较新旧视觉约束，可在新输出目录重新运行 `refine.py --mode joint --subpixel`。该模式从 ORB 对应开始做亚像素光流细化，要求往返轨迹一致，且 3D 反投影周围有连续有效的深度。报告记录视觉边数量和模式。亚像素选项保持显式启用，供同一工程做消融。[OpenCV 光流接口](https://docs.opencv.org/4.x/dc/d6b/group__video__track.html)
+
+可向 TSDF 命令加入 `--preview-triangles 12000 --preview-max-mm 12` 生成独立预览网格。在新的输出目录中保留 `observed-tsdf.glb`，当候选满足面数和双向采样偏差限额时额外写 `tsdf-preview.glb`。报告分别提供两方向的 P95 和最大采样距离。这些值反映几何简化变动，真实绝对测量精度仍需量具核对。[Open3D 网格简化](https://www.open3d.org/docs/0.19.0/tutorial/geometry/mesh.html)
 
 对于照片工程，导出时明确勾选照片。每次离线运行使用新建输出目录，并从单一子图提取完整校验过的图像与相机参数。
 

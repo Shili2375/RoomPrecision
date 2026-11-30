@@ -16,7 +16,7 @@ def matrix(k):
     fx, fy, cx, cy = k
     return np.array([[fx,0,cx],[0,fy,cy],[0,0,1]],float)
 
-def load_archive(path):
+def load_archive(path, *, subpixel=False):
     archive=json.loads(Path(path).read_text())
     if archive.get('version') != 1 or not 2 <= len(archive['frames']) <= 90: raise ValueError('need 2–90 v1 RGB-D frames')
     cal=archive.get('calibration') or {'scale':1,'offsetM':0}
@@ -34,7 +34,8 @@ def load_archive(path):
         k=matrix(f['intrinsics']);
         if not np.isfinite(pose).all() or not np.isfinite(k).all() or min(k[0,0],k[1,1])<=0 or np.linalg.det(pose[:3,:3])<.9: raise ValueError('invalid pose/intrinsics')
         kp,desc=orb.detectAndCompute(gray,None)
-        result.append(dict(depth=d, K=k, pose=pose, keypoints=kp, desc=desc, width=w,height=h))
+        result.append(dict(depth=d, K=k, pose=pose, keypoints=kp, desc=desc, width=w, height=h,
+                           visionGray=vision_thumbnail(gray) if subpixel else None))
     return result
 
 def backproject(pixels, depths, k):
@@ -47,6 +48,56 @@ def depth_at(frame,pixels):
     y=np.clip(np.rint(xy[:,1]*h/frame['height']).astype(int),0,h-1)
     return d[y,x]
 
+
+def continuous_depth_at(frame, pixels):
+    """Interpolate only inside depth cells supported by all four neighbors."""
+    d = frame["depth"]
+    h, w = d.shape
+    xy = np.asarray(pixels, dtype=float)*np.asarray([w/frame["width"], h/frame["height"]])
+    result = np.full(len(xy), np.nan)
+    inside = np.isfinite(xy).all(axis=1) & (xy >= 0).all(axis=1) & (xy < [w-1, h-1]).all(axis=1)
+    indices = np.flatnonzero(inside)
+    x, y = np.floor(xy[inside]).astype(int).T
+    patch = np.column_stack((d[y, x], d[y, x+1], d[y+1, x], d[y+1, x+1]))
+    near = np.min(patch, axis=1)
+    keep = np.isfinite(patch).all(axis=1) & (np.ptp(patch, axis=1) <= .012 + .012*near)
+    a, b = (xy[inside] - np.column_stack((x, y)))[keep].T
+    weights = np.column_stack(((1-a)*(1-b), a*(1-b), (1-a)*b, a*b))
+    result[indices[keep]] = np.sum(patch[keep]*weights, axis=1)
+    return result
+
+
+def vision_thumbnail(gray):
+    scale = min(1., 960/max(gray.shape))
+    if scale == 1:
+        return gray
+    return cv2.resize(gray, (max(1, round(gray.shape[1]*scale)), max(1, round(gray.shape[0]*scale))),
+                      interpolation=cv2.INTER_AREA)
+
+
+def refine_tracks(a, b, source, target):
+    """Initialize photometric refinement with ORB and require a round trip."""
+    first, second = a.get("visionGray"), b.get("visionGray")
+    empty = np.empty((0, 2), dtype=float)
+    if first is None or second is None or first.shape != second.shape or min(first.shape) < 24:
+        return empty, empty
+    sizes = np.asarray(first.shape[::-1], dtype=float)
+    scale_a = sizes/[a["width"], a["height"]]
+    scale_b = sizes/[b["width"], b["height"]]
+    src = np.ascontiguousarray(((source+.5)*scale_a-.5).reshape(-1, 1, 2), dtype=np.float32)
+    guess = np.ascontiguousarray(((target+.5)*scale_b-.5).reshape(-1, 1, 2), dtype=np.float32)
+    config = dict(winSize=(15, 15), maxLevel=2, criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, .01),
+                  flags=cv2.OPTFLOW_USE_INITIAL_FLOW, minEigThreshold=1e-4)
+    measured, status, _ = cv2.calcOpticalFlowPyrLK(first, second, src, guess.copy(), **config)
+    shift = np.linalg.norm((measured-guess).reshape(-1, 2), axis=1)
+    keep = (status.ravel() != 0) & (shift <= 2.)
+    if np.count_nonzero(keep) < 24:
+        return empty, empty
+    back, status_reverse, _ = cv2.calcOpticalFlowPyrLK(second, first, measured[keep], src[keep].copy(), **config)
+    consistent = (status_reverse.ravel() != 0) & (np.linalg.norm((back-src[keep]).reshape(-1, 2), axis=1) <= .5)
+    return source[keep][consistent], (measured[keep][consistent, 0]+.5)/scale_b-.5
+
+
 def pnp(points, pixels, k):
     if len(points)<24:return None
     ok,rv,tv,idx=cv2.solvePnPRansac(np.asarray(points,np.float32),np.asarray(pixels,np.float32),k,None,iterationsCount=150,reprojectionError=2.5,confidence=.999,flags=cv2.SOLVEPNP_EPNP)
@@ -57,14 +108,21 @@ def pnp(points, pixels, k):
     rms=float(np.sqrt(np.mean(np.sum((projected-np.asarray(pixels)[idx])**2,axis=1))))
     return transform,len(idx),rms
 
-def visual_edge(a,b):
+def visual_edge(a, b, *, subpixel=False):
     if a['desc'] is None or b['desc'] is None:return None
     matcher=cv2.BFMatcher(cv2.NORM_HAMMING)
     matches=matcher.knnMatch(a['desc'],b['desc'],k=2)
     reverse=matcher.match(b['desc'],a['desc']); rev={m.queryIdx:m.trainIdx for m in reverse}
     good=[m[0] for m in matches if len(m)==2 and m[0].distance<.72*m[1].distance and rev.get(m[0].trainIdx)==m[0].queryIdx]
     if len(good)<24:return None
-    pa=np.array([a['keypoints'][m.queryIdx].pt for m in good]);pb=np.array([b['keypoints'][m.trainIdx].pt for m in good]);d=depth_at(a,pa); valid=np.isfinite(d)
+    pa = np.array([a["keypoints"][m.queryIdx].pt for m in good])
+    pb = np.array([b["keypoints"][m.trainIdx].pt for m in good])
+    if subpixel:
+        pa, pb = refine_tracks(a, b, pa, pb)
+        d = continuous_depth_at(a, pa)
+    else:
+        d = depth_at(a, pa)
+    valid = np.isfinite(d)
     found=pnp(backproject(pa[valid],d[valid],a['K']),pb[valid],b['K'])
     if found is None:return None
     t,n,rms=found # camera i -> camera j
@@ -136,7 +194,7 @@ def geometry_edge(source, target, normals, prior, tree=None):
     return estimate, min(n, 150), max(1., rms/.008)
 
 
-def observations(frames, mode):
+def observations(frames, mode, *, subpixel=False):
     priors = [f["pose"] for f in frames]
     edges = []
     counts = {"visual": 0, "geometric": 0, "joint": 0, "loop": 0, "pairs": 0}
@@ -150,7 +208,7 @@ def observations(frames, mode):
         candidates.update(sorted(distant, key=lambda i: np.linalg.norm(priors[i][:3, 3]-priors[j][:3, 3]))[:4])
         for i in sorted(candidates):
             counts["pairs"] += 1
-            visual = visual_edge(frames[i], b) if mode in ("visual", "joint") else None
+            visual = visual_edge(frames[i], b, subpixel=subpixel) if mode in ("visual", "joint") else None
             geometric = geometry_edge(surface[i][0], *surface[j], np.linalg.inv(priors[j]) @ priors[i], trees[j]) if surface else None
             if visual:
                 counts["visual"] += 1
@@ -212,12 +270,15 @@ def main():
     parser.add_argument("--submap")
     parser.add_argument("--max-frames", type=int, default=90)
     parser.add_argument("--mode", choices=["prior", "visual", "geometry", "joint"], default="visual")
+    parser.add_argument("--subpixel", action="store_true", help="refine ORB matches photometrically and reject discontinuous depth")
     args = parser.parse_args()
+    if args.subpixel and args.mode not in ("visual", "joint"):
+        parser.error("--subpixel requires --mode visual or --mode joint")
     if args.archive.suffix.lower() == ".rpscan":
-        frames, source = load_submap(args.archive, args.submap, args.max_frames)
+        frames, source = load_submap(args.archive, args.submap, args.max_frames, subpixel=args.subpixel)
     else:
-        frames, source = load_archive(args.archive), {"input": "legacy_rgbd_json"}
-    prior, edges, counts = observations(frames, args.mode)
+        frames, source = load_archive(args.archive, subpixel=args.subpixel), {"input": "legacy_rgbd_json"}
+    prior, edges, counts = observations(frames, args.mode, subpixel=args.subpixel)
     poses, report = optimize(prior, edges)
     args.output.mkdir(parents=True, exist_ok=True)
     write_ply(args.output / "prior.ply", cloud(frames, prior))
@@ -225,6 +286,7 @@ def main():
     np.save(args.output / "camera-to-world.npy", np.asarray(poses), allow_pickle=False)
     report.update(source, frames=len(frames), nonAdjacentEdges=counts["loop"], mode=args.mode, edgeCounts=counts,
                   visualEdges=counts["visual"], geometricEdges=counts["geometric"],
+                  imageRegistration="orb_then_subpixel" if args.subpixel else "orb" if args.mode in ("visual", "joint") else "disabled",
                   warning="Pose residuals are not absolute survey accuracy; compare independently measured dimensions.")
     text = json.dumps(report, indent=2)
     (args.output / "visual-report.json").write_text(text, encoding="utf-8")

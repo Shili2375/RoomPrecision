@@ -4,7 +4,8 @@ import base64, json, subprocess, sys
 from pathlib import Path
 import numpy as np
 import cv2
-from refine import matrix, pnp, optimize, tf, cloud, write_ply, load_archive, visual_edge, AXIS
+from refine import (matrix, pnp, optimize, tf, cloud, write_ply, load_archive, visual_edge,
+                    continuous_depth_at, refine_tracks, AXIS)
 
 class Tests(unittest.TestCase):
     def test_pnp(self):
@@ -25,6 +26,30 @@ class Tests(unittest.TestCase):
             p=Path(tmp)/'archive.json';p.write_text(json.dumps(dict(version=1,frames=[frame(gray,0),frame(shifted,.055)])))
             a,b=load_archive(p);edge=visual_edge(a,b);self.assertIsNotNone(edge);self.assertAlmostEqual(edge[0][0,3],-.04,delta=.01)
             out=Path(tmp)/'out';subprocess.run([sys.executable,str(Path(__file__).with_name('refine.py')),str(p),str(out)],check=True,capture_output=True);self.assertTrue((out/'refined.ply').exists());self.assertEqual(json.loads((out/'visual-report.json').read_text())['visualEdges'],1)
+            a, b = load_archive(p, subpixel=True)
+            edge = visual_edge(a, b, subpixel=True)
+            self.assertIsNotNone(edge)
+            self.assertAlmostEqual(edge[0][0, 3], -.04, delta=.004)
+
+    def test_subpixel_tracks_recover_fractional_image_motion(self):
+        rng = np.random.default_rng(2026)
+        first = np.zeros((240, 320), dtype=np.uint8)
+        for x, y in rng.integers((20, 20), (299, 219), (120, 2)):
+            cv2.rectangle(first, (int(x), int(y)), (int(x+4), int(y+5)), int(rng.integers(90, 255)), -1)
+        first = cv2.GaussianBlur(first, (5, 5), .8)
+        delta = np.array([.375, -.4375])
+        second = cv2.warpAffine(first, np.float32([[1, 0, delta[0]], [0, 1, delta[1]]]), (320, 240))
+        points = cv2.goodFeaturesToTrack(first, 150, .02, 6).reshape(-1, 2)
+        a, b = (dict(visionGray=image, width=320, height=240) for image in (first, second))
+        source, measured = refine_tracks(a, b, points, points.copy())
+        self.assertGreater(len(source), 50)
+        self.assertLess(np.median(np.linalg.norm(measured-source-delta, axis=1)), .07)
+
+    def test_subpixel_depth_interpolation_rejects_edges_and_missing_neighbors(self):
+        frame = dict(depth=np.array([[1., 1.01, 2., 2.], [1.01, 1.02, 2., np.nan]]), width=4, height=2)
+        depths = continuous_depth_at(frame, [[.5, .5], [1.5, .5], [2.5, .5], [3., 0.]])
+        self.assertAlmostEqual(depths[0], 1.01)
+        self.assertTrue(np.isnan(depths[1:]).all())
     def test_cloud(self):
         frame=dict(depth=np.ones((50,50)),width=50,height=50,K=matrix([40,40,25,25]));a=cloud([frame],[np.eye(4)]);self.assertTrue(np.allclose(a[:,2],1));
         with tempfile.TemporaryDirectory() as d:

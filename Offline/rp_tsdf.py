@@ -91,6 +91,50 @@ def fuse(frames, poses, requested=.012, budget_mb=256):
                                  triangles=len(faces), open3dVersion=o3d.__version__)
 
 
+def _surface_samples(vertices, faces):
+    """Sample vertices and interior points, including all six extreme vertices."""
+    indices = np.linspace(0, len(vertices)-1, min(16000, len(vertices)), dtype=int)
+    face_indices = np.linspace(0, len(faces)-1, min(16000, len(faces)), dtype=int)
+    extrema = np.r_[vertices.argmin(axis=0), vertices.argmax(axis=0)]
+    return np.vstack((vertices[indices], vertices[extrema], vertices[faces[face_indices]].mean(axis=1)))
+
+
+def _distance_stats(o3d, points, mesh):
+    scene = o3d.t.geometry.RaycastingScene(nthreads=4)
+    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
+    query = o3d.core.Tensor(points.astype(np.float32))
+    distances = scene.compute_distance(query, nthreads=4).numpy().astype(float)
+    require(np.isfinite(distances).all(), "cannot evaluate preview surface deviation")
+    return dict(samples=len(distances), p95MM=float(np.percentile(distances, 95))*1000,
+                maxMM=float(np.max(distances))*1000)
+
+
+def preview_geometry(vertices, faces, target_triangles, max_deviation_m):
+    """Create a display draft only if sampled surface deviation remains acceptable."""
+    import open3d as o3d
+
+    require(64 <= target_triangles <= 2_000_000 and .0005 <= max_deviation_m <= .05,
+            "preview target or surface deviation budget is out of range")
+    report = dict(targetTriangles=target_triangles, limitMM=max_deviation_m*1000,
+                  sourceTriangles=len(faces), accuracy="UNKNOWN", comparison="sampled_bidirectional_surface_distance")
+    if len(faces) <= target_triangles:
+        return None, dict(report, state="source_within_budget")
+    source = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(vertices), o3d.utility.Vector3iVector(faces))
+    draft = source.simplify_quadric_decimation(target_triangles, boundary_weight=10)
+    draft.remove_degenerate_triangles()
+    draft.remove_unreferenced_vertices()
+    points, triangles = np.asarray(draft.vertices), np.asarray(draft.triangles)
+    report["candidateTriangles"] = len(triangles)
+    if not (0 < len(triangles) <= target_triangles) or not np.isfinite(points).all():
+        return None, dict(report, state="target_unavailable")
+    direct = _distance_stats(o3d, _surface_samples(vertices, faces), draft)
+    reverse = _distance_stats(o3d, _surface_samples(points, triangles), source)
+    report.update(sourceToPreview=direct, previewToSource=reverse)
+    if max(direct["maxMM"], reverse["maxMM"]) > report["limitMM"]:
+        return None, dict(report, state="deviation_exceeded")
+    return (points.copy(), triangles.copy()), dict(report, state="draft")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("scan", type=Path)
@@ -100,9 +144,13 @@ def main():
     p.add_argument("--voxel-mm", type=float, default=12)
     p.add_argument("--budget-mib", type=int, default=256)
     p.add_argument("--refined", type=Path, help="folder created by refine.py for the same inputs and frame limit")
+    p.add_argument("--preview-triangles", type=int, help="optional triangle budget for a separate display mesh")
+    p.add_argument("--preview-max-mm", type=float, default=12, help="maximum sampled source-to-draft or reverse deviation")
     args = p.parse_args()
     try:
         start = perf_counter()
+        preview_path = args.output/"tsdf-preview.glb"
+        require(not preview_path.exists(), "use a fresh output directory when a preview mesh already exists")
         frames, source = load_submap(args.scan, args.submap, args.max_frames)
         poses = [f["pose"] for f in frames]
         if args.refined:
@@ -119,6 +167,12 @@ def main():
         args.output.mkdir(parents=True, exist_ok=True)
         identifier = str(uuid5(UUID(source["submapId"]), "tsdf-observed-v1"))
         write_glb(args.output/"observed-tsdf.glb", [(identifier, vertices, faces, None)])
+        if args.preview_triangles is not None:
+            candidate, preview = preview_geometry(vertices, faces, args.preview_triangles, args.preview_max_mm/1000)
+            if candidate is not None:
+                write_glb(preview_path, [(identifier, *candidate, None)])
+                preview["file"] = preview_path.name
+            report["preview"] = preview
         report.update(source, seconds=perf_counter()-start, poseSource="refined" if args.refined else "capture",
                       state="draft", absoluteAccuracy="UNKNOWN")
         (args.output/"tsdf-report.json").write_bytes(json_bytes(report))

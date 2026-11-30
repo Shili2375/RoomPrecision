@@ -1,4 +1,4 @@
-# RoomPrecision Pro 0.5.2
+# RoomPrecision Pro 0.5.3
 
 现场 LiDAR 与摄影测量采集、项目恢复、手机三维核验、空间标注及离线独立验收工作台。工程入口支持 .rpscan 和 .rpresult，也可打开 PLY、.rptwin、CAD 报告及数字孪生工具。手机支持真三角面裁剪和模型导出，照片可通过本地 COLMAP 重建稀疏彩色点云。
 
