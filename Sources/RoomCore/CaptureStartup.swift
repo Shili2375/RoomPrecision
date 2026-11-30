@@ -5,7 +5,11 @@ public struct CaptureStartup: Sendable {
     public enum Profile: String, Sendable {
         case meshDepth = "mesh_depth"
         case depth = "depth_only"
+        case photographs = "photogrammetry"
         case video = "camera_preview"
+
+        public var usesDepth: Bool { self == .meshDepth || self == .depth }
+        public var recordsSurvey: Bool { self != .video }
     }
 
     public enum Failure: Equatable, Sendable {
@@ -27,18 +31,18 @@ public struct CaptureStartup: Sendable {
 
     public init(profile: Profile, restoringMap: Bool = false) {
         self.profile = profile
-        self.restoringMap = restoringMap && profile != .video
+        self.restoringMap = restoringMap && profile.usesDepth
     }
 
     public mutating func observe(video: Bool, depth: Bool, tracking: Bool) {
         self.video = self.video || video
-        if profile != .video && video {
-            self.depth = self.depth || depth
+        if profile.recordsSurvey && video {
+            self.depth = self.depth || profile.usesDepth && depth
             self.tracking = self.tracking || tracking
         }
     }
 
-    public var canBeginSurvey: Bool { profile != .video && video && depth && tracking }
+    public var canBeginSurvey: Bool { profile.recordsSurvey && video && tracking && (!profile.usesDepth || depth) }
 
     @discardableResult
     public mutating func beginSurvey() -> Bool {
@@ -52,7 +56,7 @@ public struct CaptureStartup: Sendable {
         if restoringMap, failure != .noDepth { return .restart(profile, restoreMap: false) }
         switch profile {
         case .meshDepth: return .restart(.depth, restoreMap: false)
-        case .depth: return .restart(.video, restoreMap: false)
+        case .depth, .photographs: return .restart(.video, restoreMap: false)
         case .video: return .showFailure
         }
     }

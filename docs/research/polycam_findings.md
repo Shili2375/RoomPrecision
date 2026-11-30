@@ -1,18 +1,20 @@
-# Polycam 7.0.10 对标证据
+# Polycam 7.0.10 技术对标证据
 
-本次参考包是用户提供的 Polycam 7.0.10，构建号 658。Windows 端使用 Python 只读检查 ZIP 目录、Info.plist、Mach-O 加载命令、符号表及编译资源元数据。主程序是 arm64，Info.plist 的最低系统版本为 iOS 18。参考包与取证摘要保存在仓库外。
+参考包为用户提供的 arm64 iOS 应用，构建号 658，应用清单要求 iOS 18。分析在 Windows 对本地包只读执行。LIEF 1.0.0 解析 Mach-O 加载命令、段、函数起点、导入及 Objective-C 元数据。Capstone 5.0.7 解码 ARM64 指令，将 `ADRP`、载入 `x1` 和选择器重定位解析到 Objective-C 分发跳板，再追踪调用方 `BL` 及其所在函数。对所选公开 API 得到 431 个直接调用点。原始包、指令和本地取证结果保存在仓库外。
 
-A 代表公开文档或直接可核查的静态观察。B 代表由多项线索支持的推断。C 代表有待运行或现场测量的假设。
+A 表示可直接核查的行为或调用。A-文档与 A-二进制分别标出事实来源。B 表示分析推断。C 表示当前未知。统计基于 246,418 个编译器记录的函数起点及 10,527 个可解析的选择器跳板。直接调用计数只覆盖所选接口，间接分发、内联和远程执行会影响覆盖。
 
-| 主题 | 证据和解释 | RoomPrecision 独立实现与状态 |
-| --- | --- | --- |
-| 一次走动的采集架构 | A。主程序链接 ARKit、RoomPlan、AVFoundation、CoreMotion。方法表有场景深度、平滑深度、置信图和会话帧接口。公开 Space Mode 说明一趟采集生成多种预览。B。至少有多源相机流水线，具体跨模式配置未知。 | FieldCapture.swift 运行同一 ARSession。分开记录深度、平滑深度、置信度及相机参数。A02–A04 的 SDK 编译已验证，设备采集组合待测。 |
-| 关键帧和测量质量 | A。原始数据文档列出图像清晰度、角速度、光轴中心深度等元数据。静态方法表出现对应的帧质量接口。B。图像质量参与某些选帧流程，触发阈值未知。 | CaptureQuality.swift 以运动和稀疏亮度样本决定常规拍照是否适宜。深度录制保持独立。FieldGeometry.swift 提供静态多帧平面拟合。F05 具备消融开关及相应的合成测试。 |
-| 定位、吸附与回路 | A。加载命令及符号确认 ARKit 提供的世界地图、网格、射线与追踪接口存在。静态元数据有重定位、平面/角点吸附及空间配准线索。C。运行时何时触发闭环、使用哪种位姿图及各模式误差均待测。 | FieldWorkflow.swift 用重定位和保守几何门槛补扫。refine.py 复用视觉约束并增加有秩检查的点到面候选。合成回归覆盖多面通过、单平面拒绝。A06、A07、F05。 |
-| 三维重建和内存 | A。主程序有已定义的 Open3D TSDF 提取符号，并链接 Metal、MetalKit 和 MetalPerformanceShaders。存在已编译 GPU 资源和网格简化的静态线索。公开模式说明体素尺寸与简化对速度的取舍。B。TSDF 和加速构建至少存在于某些路径，具体模式与设备的运行分支未知。 | rp_tsdf.py 使用公开 Open3D v0.19 API 处理验证过的 RoomPrecision 帧。写入前估算体素块预算。保留原始观测，输出带 UNKNOWN 精度状态的观测表面。A03、A05、F05。 |
-| 结构与对象 | A。主程序链接 CoreML、Vision、RoomPlan，包中有多个编译模型目录。公开场景模式支持建筑结构与现场平面图。C。模型权重、类别精度及运行管线的分工未知。 | FieldScene.swift 接通 Apple RoomPlan 和 ARKit 分类候选。对象确认、稳定 ID 和参考面保存在现场工程。A05、A09、A11。 |
-| 精度与原始导入 | A。官方文档说明逐帧相机参数、深度图、置信图和网格对齐数据。文档示例不足以确定深度比例、位姿变换方向和时间单位。C。真实用户导出能否一键转换有待样本和独立基准核对。 | reference_import.py 先检安全性，再接受显式转码配置，保留原包 SHA-256。合成通过，生产兼容性 UNKNOWN。benchmark.py 分开计算纯手机和量具约束结果。F02–F05。 |
+| 流程 | A 可核查证据 | B 推断与 C 未知 | 对 RoomPrecision 的实际影响 |
+| --- | --- | --- | --- |
+| 模块与运行时 | 二进制有 Swift 元数据、Objective-C 分发跳板及 C++ Open3D 符号。主程序导入 ARKit、RoomPlan、AVFoundation、CoreMotion、Metal、Vision 和 Core ML。应用还包含 Hermes 相关组件。 | C。无法仅由编译产物把所有页面或业务层归属到具体语言，也无法恢复原始模块边界。 | 采集、现场工程和外部重建保持独立，使用可以在测试中验证的数据协议连接。 |
+| 会话与空间定位 | 二进制。同一函数内直接出现设置会话委托、初始世界地图、场景重建、帧语义及启动会话的调用。全包检得 11 处启动、4 处初始世界地图、4 处帧语义和 5 处场景重建直接调用。文档描述 LiDAR Space 一次采集产生多种几何视图。 | B。存在能以世界地图初始化的深度或网格会话路径。C。各模式启动参数、RoomPlan 与辅助相机的并发关系、失败规则和闭环策略。 | 先让预览和传感器各自就绪，采集阶段使用同一主会话。补扫可载入世界地图，须通过几何门槛才合并。 |
+| RGB-D 帧输入 | 二进制。同一函数直接读时间戳、RGB、场景深度、平滑深度、深度图和置信图。另外的函数读相机内参、位姿及图像分辨率。确认有 AVFoundation 委托和启动调用。文档列出原始照片、逐帧相机参数、陀螺或清晰度指标。 | B。存在按相机会话帧关联的 RGB-D 流和辅助相机路径。C。缓存、时钟偏差、选片阈值、相机切换条件和真实同步误差。 | 手动补拍和常规关键帧保留实际来源、时间戳和各自内参。照片模式用位移、视角、运动和曝光控制选帧，并记录同帧位姿。 |
+| 深度到表面 | 二进制。有已定义的 Open3D 体积积分和表面提取符号。所筛查的直接调用图没有把这些符号绑定到某个已知模式。文档描述几何细节与简化档位。 | B。Open3D TSDF 能力编入应用。C。运行时选择、置信权重、消隐修补、纹理图集、内存预算及 CPU/GPU 算法分工。 | 使用公开 Open3D API 实现可独立运行的 TSDF，配合明确的体素预算、置信筛选及原始数据。手机保留实时采样反馈，外部生成可核查草稿。 |
+| GPU 与渲染 | 二进制。确认调用 Metal 命令队列、计算编码器、线程组调度，另有渲染编码、片元纹理绑定及画面提交调用。应用含 3 个编译 Metal 库。 | B。存在计算和渲染两类 GPU 路径。C。无法从这些调用将特定内核归入深度融合、网格计算或纹理映射。 | 预览在独立渲染视图显示实际 ARFrame，并对正忙的渲染通道限流。扫描写盘与外部计算独立。 |
+| 结构与对象 | 文档说明 LiDAR 空间可生成结构模型和二维户型图。二进制含 RoomPlan、Vision 和 Core ML 导入，包内识别到 6 个已编译模型目录。 | C。无法确认各模型用途、类别准确率、触发时机及与 RoomPlan 的分工。 | 同会话 RoomPlan 可选，ARKit 分类提供候选。现场确认后保存对象 ID 和参考面。 |
+| 三维交互与量测 | 文档公开视图、裁剪、测距、路径、面积和自动尺寸的产品入口。二进制确认存在射线查询及求交相关调用。 | B。部分交互使用几何或空间射线。C。各测量工具的缓存、吸附与误差模型。厂商精度描述有待同条件复测。 | 独立编写剖面裁剪、坐标检查、正视和俯视工具，实际计算距离、面积与角度，保留来源和量具读数。 |
+| 原始数据、云端和产品内效果 | 文档说明受模式与订阅影响的格式及开发者原始导出。公开照片流程包括照片预审、传统摄影测量和 Gaussian Splats。 | C。真实 RAW ZIP 未到手。深度比例、朝向和时钟须从真实样例验证。远端算法、环境配置与效果均待测。 | 只接收显式转换配置。照片以本地 COLMAP 生成稀疏草稿，保留原始单位或报告与 ARKit 轨迹的对齐，真实绝对误差保持未知。 |
 
-功能基准采用一次主扫描、清晰质量反馈、模型直接交互和定量工时测量。现阶段优先测量深度权重的消融收益，以及真实补扫是否减少返工。测量是否达到厘米或毫米级、是否优于 Polycam，以及实际现场耗时，均需要同条件的真机试验。
+相关公开资料见 [Polycam LiDAR Space](https://learn.poly.cam/hc/en-us/articles/36655587097620-How-to-Use-Space-Mode-with-LiDAR-enabled-devices)、[Polycam Object Mode](https://learn.poly.cam/hc/en-us/articles/27425185907348-How-to-Use-Object-Mode)、[原始数据导出](https://learn.poly.cam/hc/en-us/articles/38276871185044-How-to-Extract-Raw-Data-and-What-Is-Included)、[Apple RoomPlan 自定义 ARSession](https://developer.apple.com/videos/play/wwdc2023/10192/)、[Open3D RGB-D Integration](https://www.open3d.org/docs/latest/tutorial/pipelines/rgbd_integration.html) 和 [COLMAP Python 接口](https://github.com/colmap/colmap/blob/main/python/README.md)。
 
-公开来源见 [Polycam LiDAR Space Mode](https://learn.poly.cam/hc/en-us/articles/36655587097620-How-to-Use-Space-Mode-with-LiDAR-enabled-devices)、[Polycam Raw Data Export](https://learn.poly.cam/hc/en-us/articles/38276871185044-How-to-Extract-Raw-Data-and-What-Is-Included)、[Apple RoomPlan 同会话说明](https://developer.apple.com/videos/play/wwdc2023/10192/) 和 [Open3D RGB-D Integration](https://www.open3d.org/docs/latest/tutorial/pipelines/rgbd_integration.html)。
+[功能对照矩阵](product_matrix.md) 记录入口、实现状态、验收和待办。算法参数与产品效果以 [配对真机试验](precision_experiments.md) 核验。

@@ -1,12 +1,14 @@
-# RoomPrecision Pro 0.5 工程说明
+# RoomPrecision Pro 0.5.2 工程说明
 
 ## 现场工作流
 
-新建本机工程，授权相机后开始 LiDAR 扫描。采集页支持实时取点、连续静态采样和显式高清补拍。iOS 17 及支持的设备使用一套 ARSession 驱动 RoomPlan 和 ARKit。iOS 16 或缺少 RoomPlan 数据时，使用 ARKit 分类网格、矩形拟合及人工确认。扫描间隔、质量门槛和融合方式记录在采集子图中。设备无 LiDAR 时可打开工程及成果。
+打开工程的“开始采集”，按需选择空间、近物或摄影测量照片。相机画面在写入工程前启动，采集前依次检查相机帧、追踪和所选传感器。出现黑屏可使用“重试相机”或分享相机诊断。诊断包含应用与系统版本、权限、配置和就绪状态。照片模式要求支持 AR 世界追踪，可在无 LiDAR 的设备记录 JPEG、内参和相机位姿。近物模式只让两米内高置信观测进入现场点云，并保留完整原始深度。
 
-扫描完成后可切换原始网格、点云、俯视和语义对象。橙色标记表示在拟合范围内缺少支持点的单元。补扫使用原始 ARWorldMap 尝试恢复坐标，并通过点云重叠、变换量及残差门槛。独立子图保留已提交的深度、照片和检查点。在空工程中可人工指定恢复的子图作为主坐标。
+采集页支持实时取点、连续静态采样及显式高清补拍。iOS 17 及支持的设备可以在就绪的同一 ARSession 上选择启用 RoomPlan。iOS 16 或缺少 RoomPlan 数据时，使用 ARKit 分类网格、矩形拟合及人工确认。俯视格显示实际观测过的深度单元，整体未知区域留待检查。采集子图记录配置、采样间隔及融合方式。
 
-在相机或模型上选点后可记录尺寸、角度、区域、对象和照片。手工读数记录量具、用途及公差。轴向校正使用已绑定端点、明确轴向和记录的不确定度。静态多帧显示有效样本、极差和拟合质量。绝对不确定度需要独立现场证据。
+扫描完成后可切换原始网格、点云、俯视和语义对象。橙色标记表示在拟合范围内缺少支持点的单元。通过“全屏检查与裁剪”可读坐标、三轴截取、调整水平朝向并分享派生 PLY / GLB。剖切从原始几何派生，保留真实切线和开放边界，导出文件包含当前几何。补扫使用原始 ARWorldMap 尝试恢复坐标，并通过点云重叠、变换量及残差门槛。独立子图保留已提交的深度、照片和检查点。在空工程中可人工指定恢复的子图作为主坐标。
+
+在相机或模型上选点后可记录直线、水平和垂直尺寸、多点路径、角度、平面多边形区域、对象和照片。手工读数记录量具、用途及公差。轴向校正使用已绑定端点、明确轴向和记录的不确定度。静态多帧显示有效样本、极差和拟合质量。绝对不确定度需要独立现场证据。
 
 ## 模块与数据流
 
@@ -17,7 +19,7 @@
 | 测量 | RoomCore/FieldGeometry.swift、CaptureQuality.swift、Precision.swift | 点面交、静态平面、距离角度、选用的加权融合和坐标核验 |
 | 三维与标注 | iOS/FieldProjectView.swift、FieldEditors.swift、ModelPanel.swift | 原始/派生图层、语义对象、独立子图、锚点、参考面和照片 |
 | 工程交付 | RoomCore/RPContainer.swift、FieldWorkflow.swift、Offline/rp_package.py | 流式容器、逐文件 SHA-256、历史工程迁移、摘要 |
-| 外部几何 | Offline/refine.py、rp_tsdf.py、rp_model.py | 光学与几何对齐候选、Open3D TSDF、声明式 GLB 执行器 |
+| 外部几何 | Offline/refine.py、rp_tsdf.py、photo_reconstruct.py、rp_model.py | 光学与几何对齐候选、Open3D TSDF、COLMAP 照片草稿、声明式 GLB 执行器 |
 | 几何验收 | Offline/rp_geometry.py、rp_verify.py、iOS/FieldResult.swift | 读取真实 GLB 三角面、物体变换和绑定。核对成果与本机导出哈希 |
 
 ## 容器与坐标
@@ -62,6 +64,15 @@ python Offline/refine.py RoomPrecision.rpscan output/refined --mode joint
 python -m pip install -r Offline/requirements-reconstruction.txt
 python Offline/rp_tsdf.py RoomPrecision.rpscan output/tsdf --refined output/refined --voxel-mm 12 --budget-mib 256
 ~~~
+
+对于照片工程，导出时明确勾选照片。每次离线运行使用新建输出目录，并从单一子图提取完整校验过的图像与相机参数。
+
+~~~sh
+python -m pip install -r Offline/requirements-photogrammetry.txt
+python Offline/photo_reconstruct.py RoomPrecision.rpscan output/photo
+~~~
+
+COLMAP 用有重叠的照片估算相机及稀疏彩色点。输出包含 `photo-sparse.ply` 和 `photo-report.json`。报告记录注册张数、点数、单位与对齐状态。只有相机中心达到覆盖及残差门槛时，才用保存的 ARKit 轨迹将草稿对齐到该子图的坐标和尺度。未通过时保留 COLMAP 模型单位。两种结果的绝对精度都由独立量具核验。可加 `--prepare-only` 只提取素材。
 
 ## iPhone 安装
 

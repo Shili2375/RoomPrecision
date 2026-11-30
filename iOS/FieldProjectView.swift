@@ -6,6 +6,11 @@ struct FieldProjectView: View {
     private enum Layer: String, CaseIterable {
         case mesh = "网格", points = "点云", plan = "俯视", objects = "语义", calibrated = "校正"
     }
+    private struct Inspection: Identifiable {
+        let id = UUID()
+        let model: SurfaceModel
+        let range: [TwinAxis: ClosedRange<Double>]
+    }
     let store: FieldStore
     let id: String
     @State private var project: FieldProject?
@@ -37,6 +42,7 @@ struct FieldProjectView: View {
     @State private var correction: TwinCorrection?
     @State private var calibratedMesh: SurfaceModel?
     @State private var showGaps = false
+    @State private var inspection: Inspection?
 
     var body: some View {
         ScrollView {
@@ -79,6 +85,7 @@ struct FieldProjectView: View {
             } }
         }
         .sheet(item: $modelResult) { result in FieldResultScreen(result: result) }
+        .sheet(item: $inspection) { request in FieldInspectionView(source: request.model, worldRange: request.range) }
         .fileImporter(isPresented: $resultImport, allowedContentTypes: [.item]) { result in
             switch result {
             case .success(let url): loadModelResult(url)
@@ -93,7 +100,7 @@ struct FieldProjectView: View {
                 Button {
                     capture = true
                 } label: {
-                    Label(project.geometryPath == nil ? "开始 LiDAR 采集" : "局部补扫", systemImage: "camera.viewfinder")
+                    Label(project.geometryPath == nil ? "开始采集" : "局部补扫", systemImage: "camera.viewfinder")
                 }.buttonStyle(.borderedProminent).disabled(busy)
                 if project.geometryPath != nil {
                     Text("补扫先定位到原有表面。重定位或几何核验失败时，采集会出现在独立子图中。").font(.caption)
@@ -147,6 +154,8 @@ struct FieldProjectView: View {
                 .id("\(display.id)-\(layer.rawValue)-\(hideCeiling)-\(project.revision)")
                 .frame(height: 340).clipShape(RoundedRectangle(cornerRadius: 16))
                 Toggle("隐藏已分类的天花板", isOn: $hideCeiling).font(.caption)
+                Button { inspect(display) } label: { Label("全屏检查与裁剪", systemImage: "viewfinder") }
+                    .buttonStyle(.bordered).disabled(busy)
                 if main && !(scene?.coverage.unobservedFittedCells.isEmpty ?? true) {
                     Toggle("标出拟合范围内缺少观测的区域", isOn: $showGaps).font(.caption)
                 }
@@ -154,7 +163,7 @@ struct FieldProjectView: View {
                     Toggle("在模型上选点", isOn: $picking)
                     if picking {
                         HStack {
-                            Text("已选 \(pending.count) / 3 点")
+                            Text("已选 \(pending.count) / \(FieldGeometry.maximumSelection) 点")
                             Spacer()
                             Button("撤销选点") { _ = pending.popLast() }.disabled(pending.isEmpty)
                             Button("记录") { editingMark = nil; markEditor = true }.disabled(pending.isEmpty || busy)
@@ -330,12 +339,23 @@ struct FieldProjectView: View {
     }
 
     private func pick(_ point: Point, normal: Point?, project: FieldProject) {
-        guard pending.count < 3 else { message = "先保存当前标注或撤销选点。"; return }
+        guard pending.count < FieldGeometry.maximumSelection else { message = "先保存当前标注或撤销选点。"; return }
         var anchor = FieldAnchor(worldM: point, normal: normal, submapId: project.mainSubmap,
                                  geometryRevision: project.geometryRevision)
         anchor.evidenceRefs = project.geometryPath.map { [$0] } ?? []
         pending.append(anchor)
         message = nil
+    }
+
+    private func inspect(_ model: SurfaceModel) {
+        busy = true
+        Task {
+            let extent = await Task.detached(priority: .userInitiated) {
+                Dictionary(uniqueKeysWithValues: TwinAxis.allCases.map { ($0, SurfaceInspection.range(of: model, along: $0)) })
+            }.value
+            inspection = Inspection(model: model, range: extent)
+            busy = false
+        }
     }
 
     private func visibleLines(_ project: FieldProject) -> [[Point]] {

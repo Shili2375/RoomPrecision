@@ -75,7 +75,9 @@ struct FieldScene: Sendable {
                 }
             }
         } else if result.uninterrupted {
-            submap.reason = "原始帧已保留，当前数据未达到现场预览条件"
+            submap.reason = submap.captureProfile == CaptureStartup.Profile.photographs.rawValue
+                ? "照片和位姿已保存，可导出进行外部摄影测量"
+                : "原始帧已保留，当前数据未达到现场预览条件"
             notice = notice ?? submap.reason
         }
 

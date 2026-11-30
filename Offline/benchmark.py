@@ -13,7 +13,9 @@ from rp_package import json_bytes, read_json, require
 RUN_MODES = {"phone_only", "external_control"}
 METRICS = ("totalSeconds", "coverageFraction", "missedObjects", "expectedObjects",
            "missingRegions", "visitCount", "manualEntries", "supplementScans",
-           "exportSeconds", "reworkSeconds", "peakMemoryMiB", "batteryPercent", "peakTemperatureC")
+           "exportSeconds", "reworkSeconds", "peakMemoryMiB", "batteryPercent", "peakTemperatureC",
+           "meshCompletenessFraction", "structureAccuracyFraction", "textureReviewFraction",
+           "interactionSteps", "packageBytes", "scanSeconds", "processingSeconds")
 
 
 def _positive(n, zero=False):
@@ -31,6 +33,12 @@ def _p95(values):
 def _errors(values):
     return dict(n=len(values), maeMM=mean(values), medianMM=median(values), p95MM=_p95(values),
                 maxMM=max(values), spreadMM=max(values)-min(values)) if values else {"n": 0}
+
+
+def _repeatability(series):
+    ranges = [max(values)-min(values) for values in series.values() if len(values) >= 3]
+    return dict(groups=len(ranges), medianRangeMM=median(ranges), p95RangeMM=_p95(ranges),
+                maxRangeMM=max(ranges)) if ranges else {"groups": 0}
 
 
 def _pair_groups(pairs, arms):
@@ -72,6 +80,9 @@ def _pair_groups(pairs, arms):
             require(type(metrics.get("expectedObjects")) is int and type(metrics.get("missedObjects")) is int
                     and 0 <= metrics["missedObjects"] <= metrics["expectedObjects"], "invalid object counts")
             require(all(v is None or _positive(v, True) for v in metrics.values()), "invalid run metric")
+            require(all(metrics.get(k) is None or metrics[k] <= 1
+                        for k in ("meshCompletenessFraction", "structureAccuracyFraction", "textureReviewFraction")),
+                    "mesh, structure and texture quality fractions must be within 0–1")
         buckets[mode].append(trial)
     calibrating = {key for key, role in observations if role == "calibration"}
     validating = {key for key, role in observations if role == "validation"}
@@ -89,11 +100,13 @@ def _group(trials, arms, minimum, synthetic, bootstrap_n=1000):
     modes = {t["roomType"] for t in trials}
     orders = Counter(tuple(t["order"]) for t in trials)
     all_errors = defaultdict(list)
+    repeated = {arm: defaultdict(list) for arm in arms}
     for trial in trials:
         for reading in trial["readings"]:
             if reading["role"] != "validation":
                 continue
             attempts += 1
+            condition = (trial["room"], reading["referenceId"], trial["device"], trial["route"], trial["operator"])
             errors = {}
             for key, value in reading["valuesMM"].items():
                 if value is None:
@@ -101,6 +114,7 @@ def _group(trials, arms, minimum, synthetic, bootstrap_n=1000):
                 else:
                     errors[key] = abs(value-reading["referenceMM"])
                     all_errors[key].append(errors[key])
+                    repeated[key][condition].append(value)
             if len(errors) == 2:
                 pair = (errors[a], errors[b])
                 paired[trial["room"]].append(pair)
@@ -139,6 +153,8 @@ def _group(trials, arms, minimum, synthetic, bootstrap_n=1000):
               for key in METRICS if any(t["metrics"][arm].get(key) is not None for t in trials)}
         for arm in arms
     }
+    metric_counts = {arm: {key: sum(t["metrics"][arm].get(key) is not None for t in trials)
+                           for key in METRICS} for arm in arms}
     rejected = {arm: sum(failures[arm].values())/attempts for arm in arms}
     omission = {}
     for arm in arms:
@@ -155,8 +171,10 @@ def _group(trials, arms, minimum, synthetic, bootstrap_n=1000):
     return dict(state=state, synthetic=synthetic, pairs=len(trials), attempts=attempts, pairedReadings=len(complete),
                 rooms=dict(rooms), order={" then ".join(k): v for k, v in orders.items()}, common=common,
                 allObserved={arm: _errors(all_errors[arm]) for arm in arms}, rejectedFraction=rejected,
+                repeatability={arm: _repeatability(repeated[arm]) for arm in arms},
                 missingReasons={arm: dict(failures[arm]) for arm in arms}, missedObjectFraction=omission,
-                medianRunMetrics=medians, timeChange=time_delta, relativeP95Improvement=improvement,
+                medianRunMetrics=medians, metricTrialCounts=metric_counts,
+                timeChange=time_delta, relativeP95Improvement=improvement,
                 bootstrapRoomInterval95=interval, enoughForPilot=enough,
                 strata={k: {s: per_arm(v) for s, v in by_name.items()} for k, by_name in strata.items()})
 

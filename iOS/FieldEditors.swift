@@ -1,3 +1,4 @@
+import ARKit
 import ImageIO
 import RoomCore
 import SwiftUI
@@ -9,10 +10,13 @@ enum FieldLabels {
         switch kind {
         case .point: return "点位备注"
         case .distance: return "两点直线距离"
+        case .horizontalDistance: return "水平净距"
+        case .verticalDistance: return "垂直高差"
+        case .polylineDistance: return "连续多点距离"
         case .axisDistance: return "轴向投影距离"
         case .planeDistance: return "平行面间距"
         case .angle: return "三点角度"
-        case .area: return "三点区域面积"
+        case .area: return "平面区域面积"
         case .objectExtent: return "对象长宽高"
         case .featurePosition: return "参考面坐标"
         }
@@ -48,6 +52,7 @@ struct CaptureSettings: View {
     @Binding var photos: Bool
     @Binding var weightedFusion: Bool
     @Binding var roomPlan: Bool
+    @Binding var intent: FieldScanIntent
     let begin: (DepthCalibration?) -> Void
     @AppStorage("field.calibration.enabled") private var enabled = false
     @AppStorage("calMeasuredNear") private var nearObserved = ""
@@ -62,29 +67,42 @@ struct CaptureSettings: View {
         NavigationStack {
             Form {
                 Section("同会话采集") {
-                    Toggle("自动拍照并允许高清补拍", isOn: $photos)
-                    Toggle("按距离、视角和运动加权融合", isOn: $weightedFusion)
-                    if #available(iOS 17, *) {
-                        Toggle("同会话 RoomPlan 结构识别", isOn: $roomPlan)
+                    Picker("采集模式", selection: $intent) {
+                        ForEach(FieldScanIntent.allCases.filter { lidarAvailable || $0 == .photographs }) {
+                            Text($0.rawValue).tag($0)
+                        }
+                    }.pickerStyle(.inline)
+                    if intent == .photographs {
+                        Text("自动保存有重叠的图像、相机参数和位姿，可导出做外部摄影测量。").font(.caption)
+                    } else {
+                        Toggle("自动拍照并允许高清补拍", isOn: $photos)
+                        Toggle("按距离、视角和运动加权融合", isOn: $weightedFusion)
+                        if #available(iOS 17, *), intent == .space {
+                            Toggle("同会话 RoomPlan 结构识别", isOn: $roomPlan)
+                        }
+                        Text(intent == .object ? "现场点云限用两米内的高置信观测，原始深度仍持续保存。" :
+                             "深度、置信图和相机位姿持续保存在本机。").font(.caption)
                     }
-                    Text("深度、置信图和相机位姿持续保存在本机。房间结构使用设备支持的识别能力。").font(.caption)
                 }
-                Section("双点深度标定") {
-                    Toggle("应用设备标定", isOn: $enabled)
-                    if enabled {
-                        number("近端中心原始深度 mm", $nearObserved)
-                        number("近端独立测距 mm", $nearReference)
-                        number("远端中心原始深度 mm", $farObserved)
-                        number("远端独立测距 mm", $farReference)
-                        TextField("量具型号或编号", text: $instrument)
-                        TextField("标定日期（YYYY-MM-DD）", text: $recordedAt)
-                        Text("关闭标定并使用平整目标记录中心原始读数。独立验证请使用额外的留出测量。").font(.caption)
+                if intent != .photographs {
+                    Section("双点深度标定") {
+                        Toggle("应用设备标定", isOn: $enabled)
+                        if enabled {
+                            number("近端中心原始深度 mm", $nearObserved)
+                            number("近端独立测距 mm", $nearReference)
+                            number("远端中心原始深度 mm", $farObserved)
+                            number("远端独立测距 mm", $farReference)
+                            TextField("量具型号或编号", text: $instrument)
+                            TextField("标定日期（YYYY-MM-DD）", text: $recordedAt)
+                            Text("关闭标定并使用平整目标记录中心原始读数。独立验证请使用额外的留出测量。").font(.caption)
+                        }
                     }
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
             .navigationTitle("采集设置")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { if !lidarAvailable { intent = .photographs } }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("开始") { start() } }
@@ -92,12 +110,14 @@ struct CaptureSettings: View {
         }
     }
 
+    private var lidarAvailable: Bool { ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) }
+
     private func number(_ label: String, _ value: Binding<String>) -> some View {
         TextField(label, text: value).keyboardType(.decimalPad)
     }
 
     private func start() {
-        if !enabled { begin(nil); return }
+        if !enabled || intent == .photographs { begin(nil); return }
         do {
             guard let a = Double(nearObserved), let b = Double(nearReference),
                   let c = Double(farObserved), let d = Double(farReference) else { throw RoomError.invalid("请输入四项标定数据") }
@@ -142,7 +162,9 @@ struct FieldMarkEditor: View {
         let m = project.measurements.first { $0.anchorIds == original?.anchorIds }
         _name = State(initialValue: original?.name ?? "")
         _note = State(initialValue: original?.note ?? "")
-        _kind = State(initialValue: original?.kind ?? (anchors.count == 3 ? .angle : anchors.count == 2 ? .distance : .point))
+        let initial: FieldGeometry.Kind = anchors.count > 3 ? .polylineDistance :
+            anchors.count == 3 ? .angle : anchors.count == 2 ? .distance : .point
+        _kind = State(initialValue: original?.kind ?? initial)
         _role = State(initialValue: m?.role ?? .observation)
         _manual = State(initialValue: m?.source == "manual_measured" ? (m?.valueMM ?? m?.valueDeg ?? m?.valueMM2).map { String($0) } ?? "" : "")
         _uncertainty = State(initialValue: m?.uncertaintyMM.map { String($0) } ?? "")
@@ -163,7 +185,7 @@ struct FieldMarkEditor: View {
                 Section("空间标注") {
                     TextField("名称", text: $name)
                     Picker("类型", selection: $kind) {
-                        ForEach(FieldGeometry.Kind.allCases.filter { $0.count == anchors.count }, id: \.self) {
+                        ForEach(FieldGeometry.Kind.allCases.filter { $0.accepts(anchors.count) }, id: \.self) {
                             Text(FieldLabels.kind($0)).tag($0)
                         }
                     }

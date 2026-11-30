@@ -308,7 +308,7 @@ public struct FieldProject: Identifiable, Codable, Sendable {
                     Set(a.referenceFeatureIds).isSubset(of: featureIds) && a.evidenceRefs.allSatisfy(RPContainer.pathIsSafe)
               }),
               marks.allSatisfy({ (1...120).contains($0.name.count) && $0.note.count <= 8192 &&
-                  $0.anchorIds.count == $0.kind.count && Set($0.anchorIds).isSubset(of: anchorIds) &&
+                  $0.kind.accepts($0.anchorIds.count) && Set($0.anchorIds).isSubset(of: anchorIds) &&
                   $0.attachmentPaths.count <= 8 && $0.attachmentPaths.allSatisfy({
                       RPContainer.pathIsSafe($0) && $0.hasPrefix("annotations/attachments/")
                   }) }) else { throw RoomError.invalid("空间锚点、附件或参考面无效") }

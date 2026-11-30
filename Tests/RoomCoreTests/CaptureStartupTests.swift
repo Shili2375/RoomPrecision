@@ -23,6 +23,17 @@ final class CaptureStartupTests: XCTestCase {
         XCTAssertEqual(state.recover(from: .noDepth), .restart(.depth, restoreMap: false))
     }
 
+    func testPhotogrammetryRecordsOnlyAfterTrackingWithoutUsingDepth() {
+        var state = CaptureStartup(profile: .photographs, restoringMap: true)
+        state.observe(video: true, depth: true, tracking: false)
+        XCTAssertFalse(state.restoringMap)
+        XCTAssertFalse(state.depth)
+        XCTAssertFalse(state.beginSurvey())
+        state.observe(video: true, depth: false, tracking: true)
+        XCTAssertTrue(state.beginSurvey())
+        XCTAssertEqual(state.recover(from: .session), .preserveSurvey)
+    }
+
     func testStartupNeverRestartsOnceSurveyBegins() {
         var state = CaptureStartup(profile: .meshDepth, restoringMap: true)
         state.observe(video: true, depth: true, tracking: false)
@@ -33,6 +44,19 @@ final class CaptureStartupTests: XCTestCase {
         for error: CaptureStartup.Failure in [.noVideo, .noDepth, .noTracking, .session] {
             XCTAssertEqual(state.recover(from: error), .preserveSurvey)
         }
+    }
+
+    func testCoverageCountsDistinctDepthCellsWithinItsBudget() {
+        var survey = LiveSurveyCoverage(cellM: 0.25, capacity: 2)
+        survey.observe(Point(Double.greatestFiniteMagnitude, 0, 0))
+        survey.observe(Point(-0.1, 0, 0.1))
+        survey.observe(Point(-0.11, 2, 0.15))
+        survey.observe(Point(2, 0, 0))
+        survey.observe(Point(0, 0, 0))
+        let view = survey.preview(camera: Point(0, 0, 0), bearing: Point(0, 0, -4), radiusM: 0.5)
+        XCTAssertEqual(view.count, 2)
+        XCTAssertEqual(view.cells, [SIMD2(0.375, 0.625)])
+        XCTAssertEqual(view.direction, SIMD2(0, -1))
     }
 
     func testImageProjectionUsesSameCropAndOrientationAsTap() throws {

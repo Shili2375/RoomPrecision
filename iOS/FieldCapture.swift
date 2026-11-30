@@ -8,6 +8,13 @@ import SwiftUI
 import UIKit
 import simd
 
+enum FieldScanIntent: String, CaseIterable, Identifiable {
+    case space = "空间 LiDAR"
+    case object = "近距离物体 LiDAR"
+    case photographs = "摄影测量照片"
+    var id: Self { self }
+}
+
 struct FieldCaptureResult: Sendable {
     let submap: FieldSubmap
     let mesh: SurfaceModel?
@@ -24,6 +31,7 @@ struct FieldCaptureFlow: View {
         let photos: Bool
         let weightedFusion: Bool
         let roomPlan: Bool
+        let intent: FieldScanIntent
     }
 
     let store: FieldStore
@@ -33,15 +41,17 @@ struct FieldCaptureFlow: View {
     @Binding var roomPlan: Bool
     let finish: (FieldCaptureResult) -> Void
     @State private var configuration: Configuration?
+    @State private var intent: FieldScanIntent = .space
 
     var body: some View {
         if let configuration {
             FieldCaptureView(store: store, project: project, calibration: configuration.calibration,
                              photos: configuration.photos, weightedFusion: configuration.weightedFusion,
-                             roomPlan: configuration.roomPlan, finish: finish)
+                             roomPlan: configuration.roomPlan, intent: configuration.intent, finish: finish)
         } else {
-            CaptureSettings(photos: $photos, weightedFusion: $weightedFusion, roomPlan: $roomPlan) { calibration in
-                configuration = Configuration(calibration: calibration, photos: photos, weightedFusion: weightedFusion, roomPlan: roomPlan)
+            CaptureSettings(photos: $photos, weightedFusion: $weightedFusion, roomPlan: $roomPlan, intent: $intent) { calibration in
+                configuration = Configuration(calibration: calibration, photos: photos, weightedFusion: weightedFusion,
+                                              roomPlan: roomPlan, intent: intent)
             }
         }
     }
@@ -52,12 +62,16 @@ struct FieldCaptureView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var engine: FieldCaptureEngine
     @State private var stable = true
+    let intent: FieldScanIntent
     let finish: (FieldCaptureResult) -> Void
 
     init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool, weightedFusion: Bool, roomPlan: Bool,
+         intent: FieldScanIntent,
          finish: @escaping (FieldCaptureResult) -> Void) {
         _engine = StateObject(wrappedValue: FieldCaptureEngine(store: store, project: project, calibration: calibration,
-                                                            photos: photos, weightedFusion: weightedFusion, useRoomPlan: roomPlan))
+                                                            photos: photos, weightedFusion: weightedFusion, useRoomPlan: roomPlan,
+                                                            intent: intent))
+        self.intent = intent
         self.finish = finish
     }
 
@@ -74,12 +88,21 @@ struct FieldCaptureView: View {
                             ProgressView("打开相机").tint(.white).foregroundStyle(.white).allowsHitTesting(false)
                         }
                     }
+                    .overlay(alignment: .bottomTrailing) {
+                        if let footprint = engine.footprint {
+                            LiveFootprint(footprint: footprint)
+                                .frame(width: 132, height: 100).padding(10).allowsHitTesting(false)
+                        }
+                    }
                     .frame(minHeight: 180, maxHeight: .infinity)
                 Text(engine.status).font(.subheadline)
                 if let warning = engine.warning { Text(warning).font(.caption).foregroundStyle(.orange) }
-                Text("\(engine.videoReady ? "相机已送帧" : "等待相机") · \(engine.depthReady ? "深度可用" : "深度待确认") · \(engine.frames) 帧已保存")
+                if let tip = engine.captureGuidance, engine.started {
+                    Text(tip).font(.caption).foregroundStyle(.secondary)
+                }
+                Text("\(engine.videoReady ? "相机已送帧" : "等待相机") · \(intent == .photographs ? "照片与位姿" : engine.depthReady ? "深度可用" : "深度待确认") · \(engine.frames) 帧已保存")
                     .font(.caption.monospacedDigit())
-                if engine.started {
+                if engine.started && intent != .photographs {
                     Text("\(engine.meshCount) 网格块 · \(engine.markCount) 锚点 · 跳过 \(engine.skipped) 帧")
                         .font(.caption.monospacedDigit())
                 }
@@ -88,7 +111,7 @@ struct FieldCaptureView: View {
                     Text("静态 \(result.frames) 帧 / \(result.sampleCount) 样本 · 极差 \(result.repeatabilityMM, specifier: "%.1f") mm · 绝对不确定度未知")
                         .font(.caption.monospacedDigit())
                 }
-                if engine.started {
+                if engine.depthReady && engine.started {
                     Toggle("点击画面时做静态多帧测量", isOn: $stable).font(.caption)
                 }
                 if engine.canRetry || engine.permissionBlocked {
@@ -126,6 +149,28 @@ struct FieldCaptureView: View {
     }
 }
 
+private struct LiveFootprint: View {
+    let footprint: LiveSurveyCoverage.Preview
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Canvas { context, size in
+                for cell in footprint.cells {
+                    let rect = CGRect(x: cell.x*size.width-2, y: cell.y*size.height-2, width: 4, height: 4)
+                    context.fill(Path(rect), with: .color(.teal))
+                }
+                let origin = CGPoint(x: footprint.camera.x*size.width, y: footprint.camera.y*size.height)
+                let tip = CGPoint(x: origin.x+CGFloat(footprint.direction.x)*12, y: origin.y+CGFloat(footprint.direction.y)*12)
+                var line = Path()
+                line.move(to: origin); line.addLine(to: tip)
+                context.stroke(line, with: .color(.white), lineWidth: 2)
+                context.fill(Path(ellipseIn: CGRect(x: origin.x-3, y: origin.y-3, width: 6, height: 6)), with: .color(.white))
+            }
+            Text("已观测 \(footprint.count) 格").font(.caption2).foregroundStyle(.white)
+        }.padding(8).background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
 private struct SampleRequest {
     let screen: CGPoint
     let stable: Bool
@@ -150,6 +195,8 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     @Published private(set) var pictureVisible = false
     @Published private(set) var canRetry = false
     @Published private(set) var permissionBlocked = false
+    @Published private(set) var footprint: LiveSurveyCoverage.Preview?
+    @Published private(set) var captureGuidance: String?
 
     private let store: FieldStore
     private let project: FieldProject
@@ -157,11 +204,13 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     private let photos: Bool
     private let weightedFusion: Bool
     private let useRoomPlan: Bool
+    private let intent: FieldScanIntent
     private let ingress = DispatchQueue(label: "roomprecision.capture.callback", qos: .userInitiated)
     private let writer = DispatchQueue(label: "roomprecision.capture.writer", qos: .userInitiated)
     private let slot = DispatchSemaphore(value: 1)
     // Only touched on ingress.
     private var ingressSession: ObjectIdentifier?
+    private var recordingProfile: CaptureStartup.Profile = .video
     private var accepting = false
     private var scheduledAt = -Double.infinity
     private var backpressure = 0
@@ -171,6 +220,8 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     // Only touched on writer.
     private var journal: FieldJournal?
     private var fusion = DepthFusion(voxelM: 0.012, capacity: 350_000)
+    private var coverageGrid = LiveSurveyCoverage()
+    private var lastCoverageAt = -Double.infinity
     private let ci = CIContext(options: [.cacheIntermediates: false])
     private var sample: SampleRequest?
     private var latestRoom: CapturedRoom?
@@ -207,13 +258,14 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     }
 
     init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool, weightedFusion: Bool,
-         useRoomPlan: Bool) {
+         useRoomPlan: Bool, intent: FieldScanIntent) {
         self.store = store
         self.project = project
         self.calibration = calibration
         self.photos = photos
         self.weightedFusion = weightedFusion
         self.useRoomPlan = useRoomPlan
+        self.intent = intent
     }
 
     var previewFrame: ARFrame? { session?.currentFrame }
@@ -249,8 +301,13 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
 
     private func authorize(preferCompatibility: Bool, restoreMap: Bool) {
         guard !authorizationPending else { return }
-        let profile: CaptureStartup.Profile = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
-            ? (preferCompatibility ? .depth : .meshDepth) : .video
+        let profile: CaptureStartup.Profile
+        if intent == .photographs {
+            profile = .photographs
+        } else {
+            profile = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+                ? (preferCompatibility ? .depth : .meshDepth) : .video
+        }
         canRetry = false
         permissionBlocked = false
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -280,7 +337,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     }
 
     private func prepare(_ profile: CaptureStartup.Profile, restoreMap: Bool) {
-        guard profile != .video, restoreMap, let submap = project.mainSubmap else {
+        guard profile.usesDepth, restoreMap, let submap = project.mainSubmap else {
             configure(profile, map: nil)
             return
         }
@@ -317,12 +374,12 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         triedRelocalization = map != nil
         status = "正在打开相机…"
         log("starting \(profile.rawValue), worldMap=\(map != nil), default video format")
-        if project.mainSubmap != nil, map == nil {
+        if profile.usesDepth, project.mainSubmap != nil, map == nil {
             warning = "本次没有恢复上次的世界地图，采集会先保存为独立子图。"
         }
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
-        if profile != .video { config.frameSemantics.insert(.sceneDepth) }
+        if profile.usesDepth { config.frameSemantics.insert(.sceneDepth) }
         if profile == .meshDepth {
             if ARWorldTrackingConfiguration.supportsFrameSemantics([.sceneDepth, .smoothedSceneDepth]) {
                 config.frameSemantics.insert(.smoothedSceneDepth)
@@ -338,6 +395,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         session.delegate = self
         ingress.async { [self] in
             ingressSession = identifier
+            recordingProfile = profile
             accepting = false
             scheduledAt = -.infinity
             backpressure = 0
@@ -360,7 +418,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         }
         if !startup.video, now-attemptAt >= 7 {
             recover(from: .noVideo, note: "等待相机首帧超时。")
-        } else if startup.profile != .video, startup.video, !startup.depth, now-attemptAt >= 10 {
+        } else if startup.profile.usesDepth, startup.video, !startup.depth, now-attemptAt >= 10 {
             recover(from: .noDepth, note: "相机已有画面，但未收到可用深度和置信图。")
         } else if startup.restoringMap, !startup.surveyStarted, now-attemptAt >= 18 {
             recover(from: .noTracking, note: "未能及时恢复上次扫描的坐标。")
@@ -381,8 +439,8 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         depthReady = report.depth
         if state.profile == .video {
             status = "仅相机预览。此会话未进入 LiDAR 采集。"
-            canRetry = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
-        } else if !report.depth {
+            canRetry = intent == .photographs || ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+        } else if state.profile.usesDepth && !report.depth {
             status = "相机已打开，正在等待 LiDAR 深度与置信图。"
         } else if !report.tracking {
             status = state.restoringMap ? "请对准上次扫描中可辨识的表面。" : "请对准有纹理的表面并缓慢移动，以稳定空间追踪。"
@@ -393,19 +451,19 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     }
 
     private func createJournal(identifier: ObjectIdentifier, profile: CaptureStartup.Profile) {
-        status = "相机和深度已就绪，正在准备采集记录…"
+        status = "定位已就绪，正在准备采集记录…"
         writer.async { [self] in
             do {
                 let sink = try FieldJournal(store: store, project: project.id, calibration: calibration)
-                sink.submap.fusionMode = weightedFusion ? "incidence_range_motion" : "uniform"
-                sink.submap.captureProfile = profile.rawValue
+                if profile.usesDepth { sink.submap.fusionMode = weightedFusion ? "incidence_range_motion" : "uniform" }
+                sink.submap.captureProfile = intent == .object ? "object_\(profile.rawValue)" : profile.rawValue
                 try sink.writeStatus()
                 journal = sink
                 DispatchQueue.main.async { [self] in
                     guard !closing, session.map(ObjectIdentifier.init) == identifier else { return }
                     started = true
-                    canTakePhoto = photos
-                    status = "正在采集深度和相机位姿。"
+                    canTakePhoto = photos || profile == .photographs
+                    status = profile.usesDepth ? "正在采集深度和相机位姿。" : "绕物体缓慢移动，正在采集照片和位姿。"
                     ingress.async { [self] in
                         if ingressSession == identifier, !sequenceInterrupted { accepting = true }
                     }
@@ -424,7 +482,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     }
 
     private func startRoomPlan() {
-        guard useRoomPlan, startup?.profile == .meshDepth, let session,
+        guard useRoomPlan, intent == .space, startup?.profile == .meshDepth, let session,
               #available(iOS 17, *), RoomCaptureSession.isSupported else { return }
         let capture = RoomCaptureSession(arSession: session)
         capture.delegate = self
@@ -483,7 +541,8 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
             lastReport = report
             DispatchQueue.main.async { self.observe(report, from: identifier) }
         }
-        guard accepting, tracking, depth, frame.timestamp-scheduledAt >= 0.16 else { return }
+        let profile = recordingProfile
+        guard accepting, tracking, (depth || !profile.usesDepth), frame.timestamp-scheduledAt >= 0.16 else { return }
         scheduledAt = frame.timestamp
         guard slot.wait(timeout: .now()) == .success else { backpressure += 1; return }
         let skipped = backpressure
@@ -492,7 +551,11 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
             defer { slot.signal() }
             guard let journal, !ended, writeFailure == nil else { return }
             do {
-                try consume(frame, journal: journal, skipped: skipped, contiguous: contiguous)
+                if profile == .photographs {
+                    try capturePhotogrammetryFrame(frame, journal: journal)
+                } else {
+                    try consume(frame, journal: journal, skipped: skipped, contiguous: contiguous)
+                }
             } catch {
                 writeFailure = error.localizedDescription
                 ingress.async { self.accepting = false }
@@ -548,7 +611,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     }
 
     func measure(at point: CGPoint, stable: Bool) {
-        guard started, !closing, (0...1).contains(point.x), (0...1).contains(point.y) else { return }
+        guard started, depthReady, !closing, (0...1).contains(point.x), (0...1).contains(point.y) else { return }
         writer.async {
             self.sample = SampleRequest(screen: point, stable: stable)
         }
@@ -568,26 +631,48 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         motionTime = frame.timestamp
         let observation = Projector(frame: frame, depthWidth: depth.width, depthHeight: depth.height)
         let step = thermal == .serious ? 5 : 3
+        let coverageStep = step * 4
         let calibration = self.calibration
         for y in stride(from: 1, to: depth.height-1, by: step) {
             for x in stride(from: 1, to: depth.width-1, by: step) {
                 guard let d = depth.sample(x, y, edgeFilter: true) else { continue }
                 let corrected = calibration?.corrected(Double(d)) ?? Double(d)
-                guard (0.25...4).contains(corrected) else { continue }
+                guard corrected >= 0.25, corrected <= (intent == .object ? 2 : 4) else { continue }
                 var weight = 1.0
                 if weightedFusion {
                     guard let incidence = observation.incidence(x, y, center: d, depth: depth),
                           let quality = CaptureQuality.fusionWeight(depthM: corrected, incidenceCosine: incidence, motion: motion) else { continue }
                     weight = quality
                 }
-                fusion.add(observation.unproject(x, y, z: corrected), weight: weight)
+                let point = observation.unproject(x, y, z: corrected)
+                fusion.add(point, weight: weight)
+                if (x-1)%coverageStep == 0 && (y-1)%coverageStep == 0 { coverageGrid.observe(point) }
             }
         }
         let rawPatch = depth.patch(depth.width/2, depth.height/2).map { Double($0.z) * 1000 }.sorted()
         let rawMM = rawPatch.count >= 20 ? rawPatch[rawPatch.count/2] : nil
+        let guide: String?
+        if let motion, motion.speedMPS > 0.65 || motion.angularDegreesPerSecond > 50 {
+            guide = "移动较快，请降低速度，保持相邻视角重叠。"
+        } else if let rawMM, rawMM < 350 {
+            guide = "目标过近，稍微后移再采集表面。"
+        } else if let rawMM, rawMM > (intent == .object ? 1800 : 3300) {
+            guide = "目标较远，靠近目标有助于获得更密的深度观测。"
+        } else if rawMM == nil {
+            guide = "中心缺少稳定深度，请对准清楚、少反光的表面。"
+        } else {
+            guide = nil
+        }
         let pose = frame.camera.transform
+        var preview: LiveSurveyCoverage.Preview?
+        if frame.timestamp-lastCoverageAt >= 0.6 {
+            let forward = -pose.columns.2
+            preview = coverageGrid.preview(camera: observation.camera,
+                                           bearing: Point(Double(forward.x), Double(forward.y), Double(forward.z)))
+            lastCoverageAt = frame.timestamp
+        }
         let dt = frame.timestamp-(lastPhoto?.time ?? -.infinity)
-        let moved = lastPhoto.map { simd_length(pose.columns.3-$0.pose.columns.3) >= 0.16 ||
+        let moved = lastPhoto.map { simd_length(pose.columns.3-$0.pose.columns.3) >= (intent == .object ? 0.08 : 0.16) ||
             simd_dot(pose.columns.2, $0.pose.columns.2) < 0.98 } ?? true
         let recordDepth = dt >= (thermal == .serious ? 2.5 : 0.75) && (moved || dt >= 4)
         if recordDepth {
@@ -631,16 +716,49 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         let caption = waiting ?? (thermal == .serious ? "设备温度偏高，已降低采集负载。" : "正在持续采集深度和位姿。")
         let rawPhotoMissing = photos && recordDepth && lastEvidence?.photo == nil
         let depthCap = fusion.rejectedAtCapacity > 0
+        let liveMap = preview
         DispatchQueue.main.async {
             self.rawCenterMM = rawMM
             self.frames = stored
             self.meshCount = triangles
             self.markCount = marks
             self.skipped = skipped
+            self.captureGuidance = guide
+            if let liveMap { self.footprint = liveMap }
             self.status = depthCap ? "现场点云达到内存预算，原始记录继续写盘。" : caption
             if rawPhotoMissing && thermal != .serious {
                 self.warning = "有关键帧只保存深度和位姿。可按需高清补拍。"
             }
+        }
+    }
+
+    private func capturePhotogrammetryFrame(_ frame: ARFrame, journal: FieldJournal) throws {
+        let thermal = ProcessInfo.processInfo.thermalState
+        if thermal == .critical { throw RoomError.invalid("设备温度过高，请保存照片并冷却") }
+        let pose = frame.camera.transform
+        let motion = frameMotion(frame)
+        lastPose = pose
+        motionTime = frame.timestamp
+        let elapsed = frame.timestamp-(lastPhoto?.time ?? -.infinity)
+        let moved = lastPhoto.map { simd_length(pose.columns.3-$0.pose.columns.3) >= 0.07 ||
+            simd_dot(pose.columns.2, $0.pose.columns.2) < 0.99 } ?? true
+        guard moved, elapsed >= (thermal == .serious ? 2 : 0.65) else { return }
+        let quality = imageQuality(frame.capturedImage)
+        let decision = CaptureQuality.photoDecision(enabled: true, thermalPaused: false, motion: motion, image: quality)
+        guard decision == "eligible", let photo = jpeg(frame, dimension: 2800) else {
+            DispatchQueue.main.async { self.status = "画面曝光或运动条件不佳，请稳住手机再缓慢移动。" }
+            return
+        }
+        var record = frameRecord(frame, submap: journal.submap.id, jpeg: photo, depth: nil, kind: "photogrammetry_rgb")
+        record.motion = motion
+        record.imageQuality = quality
+        record.imageDecision = "saved"
+        _ = try journal.append(record, jpeg: photo.data)
+        lastPhoto = (frame.timestamp, pose)
+        let count = journal.submap.frameCount
+        DispatchQueue.main.async {
+            self.frames = count
+            self.status = "照片和位姿已保存。围绕目标移动，保持前后画面重叠。"
         }
     }
 

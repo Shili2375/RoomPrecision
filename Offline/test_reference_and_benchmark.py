@@ -131,6 +131,21 @@ class ReferenceAndBenchmarkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "held-out"):
             analyze(data)
 
+    def test_repeatability_groups_physical_targets_and_preserves_missing_metrics(self):
+        data = paired_data()
+        trials = data["pairs"][:3]
+        data["pairs"] = trials
+        for trial, reading in zip(trials, (996, 1000, 1004)):
+            trial["readings"][0]["valuesMM"]["candidate"] = reading
+        trials[0]["metrics"]["candidate"]["meshCompletenessFraction"] = .8
+        group = analyze(data)["groups"]["phone_only"]
+        self.assertEqual(group["repeatability"]["candidate"], dict(groups=1, medianRangeMM=8, p95RangeMM=8, maxRangeMM=8))
+        self.assertEqual(group["metricTrialCounts"]["candidate"]["meshCompletenessFraction"], 1)
+        self.assertEqual(group["metricTrialCounts"]["baseline"]["meshCompletenessFraction"], 0)
+        trials[0]["metrics"]["candidate"]["meshCompletenessFraction"] = 1.01
+        with self.assertRaisesRegex(ValueError, "fractions"):
+            analyze(data)
+
 
 if __name__ == "__main__":
     unittest.main()
