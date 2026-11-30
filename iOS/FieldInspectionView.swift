@@ -5,6 +5,8 @@ struct FieldInspectionView: View {
     @Environment(\.dismiss) private var dismiss
     let source: SurfaceModel
     let worldRange: [TwinAxis: ClosedRange<Double>]
+    var photo: FieldPhotoPreview? = nil
+    @State private var usePhoto = true
     @State private var edited: SurfaceModel?
     @State private var axis = TwinAxis.y
     @State private var lower = 0.0
@@ -26,6 +28,10 @@ struct FieldInspectionView: View {
                     Picker("显示", selection: $mode) {
                         ForEach(ModelMode.allCases) { Text($0.rawValue).tag($0) }
                     }.pickerStyle(.segmented)
+                    if let photo, edited == nil {
+                        Toggle("实景照片融合（顶点颜色）", isOn: $usePhoto).font(.caption)
+                        Text("有效照片 \(photo.frames) 张 · 顶点着色覆盖 \(Int(photo.coverage*100))% · 非 UV 纹理").font(.caption).foregroundStyle(.secondary)
+                    }
                     HStack {
                         Toggle("俯视", isOn: $top)
                         Toggle("隐藏天花板", isOn: $hideCeiling)
@@ -54,8 +60,8 @@ struct FieldInspectionView: View {
         return VStack(alignment: .leading, spacing: 6) {
             ModelViewport(model: shown, mode: shown.isMesh ? mode : .points, hideCeiling: hideCeiling,
                           markers: selected.map { [$0] } ?? [], topDown: top,
-                          onSurfacePick: { point, _ in selected = point })
-                .id("\(shown.id)-\(mode.rawValue)-\(top)-\(hideCeiling)")
+                          onSurfacePick: { point, _ in selected = point }, photoColors: edited == nil && usePhoto ? photo?.colors : nil)
+                .id("\(shown.id)-\(mode.rawValue)-\(top)-\(hideCeiling)-\(usePhoto)")
                 .frame(height: 410).clipShape(RoundedRectangle(cornerRadius: 16))
             Text("\(shown.vertices.count.formatted()) 顶点 · \(shown.triangles.count.formatted()) 三角面")
                 .font(.caption.monospacedDigit())

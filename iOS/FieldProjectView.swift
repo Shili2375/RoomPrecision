@@ -10,6 +10,7 @@ struct FieldProjectView: View {
         let id = UUID()
         let model: SurfaceModel
         let range: [TwinAxis: ClosedRange<Double>]
+        let photo: FieldPhotoPreview?
     }
     let store: FieldStore
     let id: String
@@ -43,6 +44,10 @@ struct FieldProjectView: View {
     @State private var calibratedMesh: SurfaceModel?
     @State private var showGaps = false
     @State private var inspection: Inspection?
+    @State private var photoPreview: FieldPhotoPreview?
+    @State private var photoLoading = false
+    @State private var showPhoto = true
+    @State private var photoStatus: String?
 
     var body: some View {
         ScrollView {
@@ -62,6 +67,7 @@ struct FieldProjectView: View {
         .navigationTitle(project?.name ?? "现场工程")
         .navigationBarTitleDisplayMode(.inline)
         .task { await reload() }
+        .task(id: scene?.mesh?.id) { await preparePhotoPreview() }
         .fullScreenCover(isPresented: $capture) {
             if let project {
                 FieldCaptureFlow(store: store, project: project, photos: $photos,
@@ -85,7 +91,7 @@ struct FieldProjectView: View {
             } }
         }
         .sheet(item: $modelResult) { result in FieldResultScreen(result: result) }
-        .sheet(item: $inspection) { request in FieldInspectionView(source: request.model, worldRange: request.range) }
+        .sheet(item: $inspection) { request in FieldInspectionView(source: request.model, worldRange: request.range, photo: request.photo) }
         .fileImporter(isPresented: $resultImport, allowedContentTypes: [.item]) { result in
             switch result {
             case .success(let url): loadModelResult(url)
@@ -145,14 +151,20 @@ struct FieldProjectView: View {
                 let lines = canAnnotate ? visibleLines(project) : []
                 let objects = main && layer == .objects ? project.objects.map(\.box) : []
                 let gaps = main && showGaps ? scene?.coverage.unobservedFittedCells ?? [] : []
+                let photo = showPhoto && main && layer == .mesh && photoPreview?.modelID == display.id ? photoPreview : nil
                 let visibleGaps = gaps.filter { !hideCeiling || $0.fittedFace != 5 }.map(\.centerM)
                 ModelViewport(model: display, mode: pointMode ? .points : .surface, hideCeiling: hideCeiling,
                               markers: markerPoints, boxes: objects, showSurface: layer != .objects || objects.isEmpty,
                               topDown: layer == .plan, markerLines: lines, gapPoints: visibleGaps, onSurfacePick: { p, normal in
                     if canAnnotate && layer != .objects && picking { pick(p, normal: normal, project: project) }
-                })
-                .id("\(display.id)-\(layer.rawValue)-\(hideCeiling)-\(project.revision)")
+                }, photoColors: photo?.colors)
+                .id("\(display.id)-\(layer.rawValue)-\(hideCeiling)-\(project.revision)-\(photo != nil)")
                 .frame(height: 340).clipShape(RoundedRectangle(cornerRadius: 16))
+                if main && layer == .mesh {
+                    Toggle("实景照片融合（顶点颜色）", isOn: $showPhoto).font(.caption)
+                    if photoLoading { ProgressView("正在融合 RGB-D 实景颜色…").font(.caption) }
+                    if let photoStatus { Text(photoStatus).font(.caption).foregroundStyle(.secondary) }
+                }
                 Toggle("隐藏已分类的天花板", isOn: $hideCeiling).font(.caption)
                 Button { inspect(display) } label: { Label("全屏检查与裁剪", systemImage: "viewfinder") }
                     .buttonStyle(.bordered).disabled(busy)
@@ -353,7 +365,7 @@ struct FieldProjectView: View {
             let extent = await Task.detached(priority: .userInitiated) {
                 Dictionary(uniqueKeysWithValues: TwinAxis.allCases.map { ($0, SurfaceInspection.range(of: model, along: $0)) })
             }.value
-            inspection = Inspection(model: model, range: extent)
+            inspection = Inspection(model: model, range: extent, photo: photoPreview?.modelID == model.id ? photoPreview : nil)
             busy = false
         }
     }
@@ -390,6 +402,28 @@ struct FieldProjectView: View {
         a.source = "algorithm_fitted"
         pending = [a]
         message = "已生成待确认的参考面交点。"
+    }
+
+    private func preparePhotoPreview() async {
+        photoPreview = nil
+        photoStatus = nil
+        photoLoading = false
+        guard let mesh = scene?.mesh, mesh.isMesh else { return }
+        let store = store, projectID = id
+        photoLoading = true
+        let worker = Task.detached(priority: .utility) {
+            try FieldPhotoPreview.build(mesh: mesh, projectID: projectID, store: store)
+        }
+        do {
+            let result = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
+            guard !Task.isCancelled, scene?.mesh?.id == mesh.id else { return }
+            photoPreview = result.coverage > 0 ? result : nil
+            photoStatus = result.frames == 0 ? "没有可配准的同步 RGB-D 照片；请开启照片采集后补扫。" : "有效照片 \(result.frames) 张 · 顶点着色覆盖 \(Int(result.coverage*100))% · 未观测区域为灰色"
+        } catch {
+            guard !Task.isCancelled, scene?.mesh?.id == mesh.id else { return }
+            photoStatus = error.localizedDescription
+        }
+        if !Task.isCancelled, scene?.mesh?.id == mesh.id { photoLoading = false }
     }
 
     private func reload() async {

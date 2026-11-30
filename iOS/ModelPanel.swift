@@ -93,6 +93,7 @@ struct ModelViewport:UIViewRepresentable {
     var markerLines: [[Point]] = []
     var gapPoints: [Point] = []
     var onSurfacePick: ((Point, Point?) -> Void)? = nil
+    var photoColors: [SIMD4<Float>]? = nil
     func makeCoordinator()->Coordinator {Coordinator(self)}
     func makeUIView(context:Context)->SCNView {
         let view=SCNView(frame:.zero)
@@ -108,6 +109,11 @@ struct ModelViewport:UIViewRepresentable {
         let size=max(0.2,max(hi.x-lo.x,max(hi.y-lo.y,hi.z-lo.z)))
         let verts=SCNGeometrySource(vertices:points)
         var sources=[verts]
+        let hasPhoto = mode == .surface && photoColors?.count == points.count
+        if hasPhoto, let photoColors {
+            let bytes = photoColors.withUnsafeBufferPointer { Data(buffer: $0) }
+            sources.append(SCNGeometrySource(data: bytes, semantic: .color, vectorCount: points.count, usesFloatComponents: true, componentsPerVector: 4, bytesPerComponent: 4, dataOffset: 0, dataStride: MemoryLayout<SIMD4<Float>>.stride))
+        }
         var elements:[SCNGeometryElement]=[],materials:[SCNMaterial]=[]
         if model.isMesh && mode != .points {
             var groups:[UInt8:[UInt32]]=[:]
@@ -123,7 +129,7 @@ struct ModelViewport:UIViewRepresentable {
                 guard let indices=groups[code],!indices.isEmpty else{continue}
                 let data=indices.withUnsafeBufferPointer{Data(buffer:$0)}
                 elements.append(SCNGeometryElement(data:data,primitiveType:.triangles,primitiveCount:indices.count/3,bytesPerIndex:4))
-                let m=SCNMaterial();m.diffuse.contents=color(code);m.lightingModel = .blinn;m.isDoubleSided=true
+                let m=SCNMaterial();m.diffuse.contents=hasPhoto ? UIColor.white : color(code);m.lightingModel = hasPhoto ? .constant : .blinn;m.isDoubleSided=true
                 if mode == .wire {m.fillMode = .lines;m.lightingModel = .constant}
                 materials.append(m)
             }
