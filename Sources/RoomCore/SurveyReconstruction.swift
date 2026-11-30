@@ -152,7 +152,7 @@ public final class SurveyReconstruction {
         let p = rpr_gaps(context, &count)
         let points = p.map { p in (0..<count).map { Self.point(p, $0*3) } } ?? []
         let instances = rpr_instances(context, &count)
-        let candidates = instances.map { instances in
+        let candidates: [ReconstructionCandidate] = instances.map { instances in
             (0..<count).map { i in
                 let candidate = instances[i]
                 let lo = candidate.minimum, hi = candidate.maximum
