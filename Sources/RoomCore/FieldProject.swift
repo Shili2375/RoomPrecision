@@ -213,6 +213,13 @@ public struct FieldReview: Codable, Sendable {
     public var reviewedAt: String?
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        if values.contains(.checks) { checks = try values.decode([String: Bool].self, forKey: .checks) }
+        if values.contains(.reviewer) { reviewer = try values.decode(String.self, forKey: .reviewer) }
+        reviewedAt = try values.decodeIfPresent(String.self, forKey: .reviewedAt)
+    }
 }
 
 public struct FieldProject: Identifiable, Codable, Sendable {

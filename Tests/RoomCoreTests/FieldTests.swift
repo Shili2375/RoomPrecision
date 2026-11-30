@@ -3,6 +3,26 @@ import XCTest
 @testable import RoomCore
 
 final class FieldTests: XCTestCase {
+    func testImportScanWithEmptyReviewRecord() throws {
+        let dir = try workspace()
+        let project = FieldProject(name: "Empty review", device: "synthetic", os: "test")
+        var snapshot = try XCTUnwrap(JSONSerialization.jsonObject(with: RPContainer.encoder().encode(project)) as? [String: Any])
+        snapshot["review"] = [String: Any]()
+        let file = dir.appendingPathComponent("project.json")
+        try JSONSerialization.data(withJSONObject: snapshot).write(to: file)
+        let manifest = RPPackageManifest(kind: "scan", projectId: project.id, captureRevision: project.revision,
+                                         createdAt: project.createdAt, appVersion: "0.6.0", device: project.device,
+                                         os: project.os, worldFromCapture: nil, missing: [], sources: ["synthetic"])
+        let scan = dir.appendingPathComponent("unreviewed.rpscan")
+        try RPContainer.write(manifest, sources: [.init("field/project.json", file, "application/json", "project_snapshot")], to: scan)
+        let store = FieldStore(root: dir.appendingPathComponent("projects"))
+        let opened = try store.importScan(scan)
+        XCTAssertTrue(opened.review.checks.isEmpty)
+        XCTAssertEqual(opened.review.reviewer, "")
+        XCTAssertNil(opened.review.reviewedAt)
+        XCTAssertThrowsError(try JSONDecoder().decode(FieldReview.self, from: Data(#"{"checks":"invalid"}"#.utf8)))
+    }
+
     private func workspace() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(RPContainer.newID())
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
