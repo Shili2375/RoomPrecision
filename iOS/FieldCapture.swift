@@ -18,44 +18,98 @@ struct FieldCaptureResult: Sendable {
     let notice: String?
 }
 
+struct FieldCaptureFlow: View {
+    private struct Configuration {
+        let calibration: DepthCalibration?
+        let photos: Bool
+        let weightedFusion: Bool
+        let roomPlan: Bool
+    }
+
+    let store: FieldStore
+    let project: FieldProject
+    @Binding var photos: Bool
+    @Binding var weightedFusion: Bool
+    @Binding var roomPlan: Bool
+    let finish: (FieldCaptureResult) -> Void
+    @State private var configuration: Configuration?
+
+    var body: some View {
+        if let configuration {
+            FieldCaptureView(store: store, project: project, calibration: configuration.calibration,
+                             photos: configuration.photos, weightedFusion: configuration.weightedFusion,
+                             roomPlan: configuration.roomPlan, finish: finish)
+        } else {
+            CaptureSettings(photos: $photos, weightedFusion: $weightedFusion, roomPlan: $roomPlan) { calibration in
+                configuration = Configuration(calibration: calibration, photos: photos, weightedFusion: weightedFusion, roomPlan: roomPlan)
+            }
+        }
+    }
+}
+
 struct FieldCaptureView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var engine: FieldCaptureEngine
     @State private var stable = true
     let finish: (FieldCaptureResult) -> Void
 
-    init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool, weightedFusion: Bool,
+    init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool, weightedFusion: Bool, roomPlan: Bool,
          finish: @escaping (FieldCaptureResult) -> Void) {
         _engine = StateObject(wrappedValue: FieldCaptureEngine(store: store, project: project, calibration: calibration,
-                                                            photos: photos, weightedFusion: weightedFusion))
+                                                            photos: photos, weightedFusion: weightedFusion, useRoomPlan: roomPlan))
         self.finish = finish
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-                FieldCamera(engine: engine, stable: stable)
+            if ARWorldTrackingConfiguration.isSupported {
+                CameraFramePreview(frame: { engine.previewFrame }, onAttach: engine.attachPreview,
+                                   onFirstPicture: engine.pictureShown, onPick: { engine.measure(at: $0, stable: stable) })
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                     .overlay(alignment: .center) {
-                        Image(systemName: "plus").foregroundStyle(.white).shadow(radius: 2).allowsHitTesting(false)
+                        if engine.pictureVisible {
+                            Image(systemName: "plus").foregroundStyle(.white).shadow(radius: 2).allowsHitTesting(false)
+                        } else if !engine.canRetry {
+                            ProgressView("打开相机").tint(.white).foregroundStyle(.white).allowsHitTesting(false)
+                        }
                     }
+                    .frame(minHeight: 180, maxHeight: .infinity)
                 Text(engine.status).font(.subheadline)
                 if let warning = engine.warning { Text(warning).font(.caption).foregroundStyle(.orange) }
-                Text("\(engine.frames) 帧 · \(engine.meshCount) 网格块 · \(engine.markCount) 锚点 · 跳过 \(engine.skipped) 帧")
+                Text("\(engine.videoReady ? "相机已送帧" : "等待相机") · \(engine.depthReady ? "深度可用" : "深度待确认") · \(engine.frames) 帧已保存")
                     .font(.caption.monospacedDigit())
+                if engine.started {
+                    Text("\(engine.meshCount) 网格块 · \(engine.markCount) 锚点 · 跳过 \(engine.skipped) 帧")
+                        .font(.caption.monospacedDigit())
+                }
                 if let depth = engine.rawCenterMM { Text("中心原始深度 \(depth, specifier: "%.1f") mm").font(.caption.monospacedDigit()) }
                 if let result = engine.lastMeasurement {
                     Text("静态 \(result.frames) 帧 / \(result.sampleCount) 样本 · 极差 \(result.repeatabilityMM, specifier: "%.1f") mm · 绝对不确定度未知")
                         .font(.caption.monospacedDigit())
                 }
-                Toggle("点击画面时做静态多帧测量", isOn: $stable).font(.caption)
+                if engine.started {
+                    Toggle("点击画面时做静态多帧测量", isOn: $stable).font(.caption)
+                }
+                if engine.canRetry || engine.permissionBlocked {
+                    HStack {
+                        if engine.permissionBlocked, let settings = URL(string: UIApplication.openSettingsURLString) {
+                            Link("打开系统设置", destination: settings).buttonStyle(.bordered)
+                        }
+                        Button("重试相机") { engine.retryCamera() }.buttonStyle(.bordered).disabled(engine.closing)
+                    }
+                }
                 HStack {
                     if engine.canTakePhoto {
-                        Button { engine.takePhoto() } label: { Label("高清补拍", systemImage: "camera.aperture") }
+                        Button { engine.takePhoto() } label: { Label("补拍", systemImage: "camera.aperture") }
                             .buttonStyle(.bordered).disabled(!engine.started || engine.closing)
                     }
                     Spacer()
-                    Button(engine.closing ? "正在保存…" : "结束并保存") {
+                    if engine.videoReady || engine.canRetry {
+                        ShareLink(item: engine.diagnosticSummary) { Image(systemName: "square.and.arrow.up") }
+                            .accessibilityLabel("分享相机诊断")
+                    }
+                    Button(engine.closing ? "正在保存…" : engine.started ? "结束并保存" : "返回") {
                         engine.finish { result in
                             if let result { finish(result) }
                             dismiss()
@@ -63,43 +117,12 @@ struct FieldCaptureView: View {
                     }.buttonStyle(.borderedProminent).disabled(engine.closing)
                 }
             } else {
-                Text("此设备没有可用的 ARKit LiDAR 深度采集。仍可打开工程和建模成果。")
+                Text("此设备没有可用的 ARKit 相机会话。仍可打开工程和建模成果。")
                 Button("返回") { dismiss() }
             }
-        }.padding().interactiveDismissDisabled().onDisappear { engine.abandon() }
-    }
-}
-
-private struct FieldCamera: UIViewRepresentable {
-    let engine: FieldCaptureEngine
-    let stable: Bool
-
-    func makeCoordinator() -> Coordinator { Coordinator(engine: engine, stable: stable) }
-
-    func makeUIView(context: Context) -> ARSCNView {
-        let view = ARSCNView(frame: .zero)
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pick(_:)))
-        view.addGestureRecognizer(tap)
-        engine.start(view.session)
-        return view
-    }
-
-    func updateUIView(_ view: ARSCNView, context: Context) { context.coordinator.stable = stable }
-
-    final class Coordinator: NSObject {
-        let engine: FieldCaptureEngine
-        var stable: Bool
-        init(engine: FieldCaptureEngine, stable: Bool) { self.engine = engine; self.stable = stable }
-
-        @objc func pick(_ tap: UITapGestureRecognizer) {
-            guard let view = tap.view as? ARSCNView, let frame = view.session.currentFrame,
-                  view.bounds.width > 0, view.bounds.height > 0 else { return }
-            let at = tap.location(in: view)
-            let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
-            let normalized = CGPoint(x: at.x/view.bounds.width, y: at.y/view.bounds.height)
-            let target = normalized.applying(frame.displayTransform(for: orientation, viewportSize: view.bounds.size).inverted())
-            engine.measure(at: target, stable: stable)
-        }
+        }.padding().interactiveDismissDisabled()
+            .onChange(of: scenePhase) { phase in if phase == .active { engine.applicationActive() } }
+            .onDisappear { engine.abandon() }
     }
 }
 
@@ -122,21 +145,29 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     @Published private(set) var started = false
     @Published private(set) var closing = false
     @Published private(set) var canTakePhoto = false
+    @Published private(set) var videoReady = false
+    @Published private(set) var depthReady = false
+    @Published private(set) var pictureVisible = false
+    @Published private(set) var canRetry = false
+    @Published private(set) var permissionBlocked = false
 
     private let store: FieldStore
     private let project: FieldProject
     private let calibration: DepthCalibration?
     private let photos: Bool
     private let weightedFusion: Bool
+    private let useRoomPlan: Bool
     private let ingress = DispatchQueue(label: "roomprecision.capture.callback", qos: .userInitiated)
     private let writer = DispatchQueue(label: "roomprecision.capture.writer", qos: .userInitiated)
     private let slot = DispatchSemaphore(value: 1)
     // Only touched on ingress.
+    private var ingressSession: ObjectIdentifier?
     private var accepting = false
     private var scheduledAt = -Double.infinity
     private var backpressure = 0
     private var sequenceInterrupted = false
     private var normalSeen = false
+    private var lastReport: SensorReport?
     // Only touched on writer.
     private var journal: FieldJournal?
     private var fusion = DepthFusion(voxelM: 0.012, capacity: 350_000)
@@ -157,110 +188,303 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     private var writeFailure: String?
     private var worldMapRequested = false
     // Main-thread session lifecycle.
-    private weak var session: ARSession?
+    private var session: ARSession?
     private var roomPlan: RoomCaptureSession?
     private var triedRelocalization = false
     private var shotPending = false
+    private var attached = false
+    private var authorizationPending = false
+    private var startup: CaptureStartup?
+    private var watchdog: Timer?
+    private var attemptAt = 0.0
+    private var lastFrameAt = 0.0
+    private var lastFrameTimestamp: Double?
+    private var diagnostic: [String] = []
 
-    init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool, weightedFusion: Bool) {
+    private struct SensorReport: Equatable {
+        let depth: Bool
+        let tracking: Bool
+    }
+
+    init(store: FieldStore, project: FieldProject, calibration: DepthCalibration?, photos: Bool, weightedFusion: Bool,
+         useRoomPlan: Bool) {
         self.store = store
         self.project = project
         self.calibration = calibration
         self.photos = photos
         self.weightedFusion = weightedFusion
+        self.useRoomPlan = useRoomPlan
     }
 
-    func start(_ session: ARSession) {
-        self.session = session
+    var previewFrame: ARFrame? { session?.currentFrame }
+
+    var diagnosticSummary: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        return (["RoomPrecision \(version), \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
+                 "authorization=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)",
+                 "worldTracking=\(ARWorldTrackingConfiguration.isSupported)",
+                 "sceneDepth=\(ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth))",
+                 "frames=\(frames), video=\(videoReady), displayed=\(pictureVisible), depth=\(depthReady)"] + diagnostic).joined(separator: "\n")
+    }
+
+    func attachPreview() {
+        guard !attached, !closing else { return }
+        attached = true
+        authorize(preferCompatibility: false, restoreMap: true)
+    }
+
+    func pictureShown() {
+        pictureVisible = true
+        log("preview rendered")
+    }
+
+    func applicationActive() {
+        if permissionBlocked, AVCaptureDevice.authorizationStatus(for: .video) == .authorized { retryCamera() }
+    }
+
+    func retryCamera() {
+        guard attached, !closing, startup?.surveyStarted != true else { return }
+        authorize(preferCompatibility: startup != nil, restoreMap: startup == nil)
+    }
+
+    private func authorize(preferCompatibility: Bool, restoreMap: Bool) {
+        guard !authorizationPending else { return }
+        let profile: CaptureStartup.Profile = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+            ? (preferCompatibility ? .depth : .meshDepth) : .video
+        canRetry = false
+        permissionBlocked = false
         switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: prepare()
+        case .authorized:
+            prepare(profile, restoreMap: restoreMap)
         case .notDetermined:
+            status = "请求相机访问…"
+            authorizationPending = true
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
                     guard let self, !self.closing else { return }
-                    if granted { self.prepare() } else { self.status = "相机权限已拒绝，可从系统设置重新授权。" }
+                    self.authorizationPending = false
+                    if granted { self.prepare(profile, restoreMap: restoreMap) }
+                    else { self.permissionDenied() }
                 }
             }
-        default: status = "相机权限未授权，可从系统设置重新授权。"
+        default:
+            permissionDenied()
         }
     }
 
-    private func prepare() {
+    private func permissionDenied() {
+        permissionBlocked = true
+        canRetry = true
+        status = "相机访问未授权。"
+        log("camera authorization denied or restricted")
+    }
+
+    private func prepare(_ profile: CaptureStartup.Profile, restoreMap: Bool) {
+        guard profile != .video, restoreMap, let submap = project.mainSubmap else {
+            configure(profile, map: nil)
+            return
+        }
+        status = "读取补扫定位地图…"
+        writer.async { [self] in
+            var prior: ARWorldMap?
+            if let url = try? store.projectURL(project.id, "capture/submaps/\(submap)/world-map.bin"),
+               let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+               (1..<(32 * RPContainer.block)).contains(size), let data = try? Data(contentsOf: url) {
+                prior = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data)
+            }
+            let map = prior
+            DispatchQueue.main.async { [self] in
+                guard !closing else { return }
+                configure(profile, map: map)
+            }
+        }
+    }
+
+    private func configure(_ profile: CaptureStartup.Profile, map: ARWorldMap?) {
+        closeSession()
+        let session = ARSession()
+        self.session = session
+        let identifier = ObjectIdentifier(session)
+        startup = CaptureStartup(profile: profile, restoringMap: map != nil)
+        videoReady = false
+        depthReady = false
+        canRetry = false
+        canTakePhoto = false
+        let now = ProcessInfo.processInfo.systemUptime
+        attemptAt = now
+        lastFrameAt = now
+        lastFrameTimestamp = nil
+        triedRelocalization = map != nil
+        status = "正在打开相机…"
+        log("starting \(profile.rawValue), worldMap=\(map != nil), default video format")
+        if project.mainSubmap != nil, map == nil {
+            warning = "本次没有恢复上次的世界地图，采集会先保存为独立子图。"
+        }
+        let config = ARWorldTrackingConfiguration()
+        config.worldAlignment = .gravity
+        if profile != .video { config.frameSemantics.insert(.sceneDepth) }
+        if profile == .meshDepth {
+            if ARWorldTrackingConfiguration.supportsFrameSemantics([.sceneDepth, .smoothedSceneDepth]) {
+                config.frameSemantics.insert(.smoothedSceneDepth)
+            }
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+                config.sceneReconstruction = .meshWithClassification
+            } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+                config.sceneReconstruction = .mesh
+            }
+        }
+        config.initialWorldMap = map
+        session.delegateQueue = ingress
+        session.delegate = self
+        ingress.async { [self] in
+            ingressSession = identifier
+            accepting = false
+            scheduledAt = -.infinity
+            backpressure = 0
+            sequenceInterrupted = false
+            normalSeen = false
+            lastReport = nil
+        }
+        session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.checkCamera() }
+        watchdog = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func checkCamera() {
+        guard !closing, UIApplication.shared.applicationState == .active, let session, let startup else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let timestamp = session.currentFrame?.timestamp, timestamp != lastFrameTimestamp {
+            lastFrameTimestamp = timestamp
+            lastFrameAt = now
+        }
+        if !startup.video, now-attemptAt >= 7 {
+            recover(from: .noVideo, note: "等待相机首帧超时。")
+        } else if startup.profile != .video, startup.video, !startup.depth, now-attemptAt >= 10 {
+            recover(from: .noDepth, note: "相机已有画面，但未收到可用深度和置信图。")
+        } else if startup.restoringMap, !startup.surveyStarted, now-attemptAt >= 18 {
+            recover(from: .noTracking, note: "未能及时恢复上次扫描的坐标。")
+        } else if startup.video, now-lastFrameAt >= 7 {
+            recover(from: .noVideo, note: "相机会话已停止发送新帧。")
+        } else if startup.video, !pictureVisible, now-attemptAt >= 6 {
+            warning = "系统已发送相机帧，预览尚未绘制。可使用相机诊断分享状态。"
+        }
+    }
+
+    private func observe(_ report: SensorReport, from identifier: ObjectIdentifier) {
+        guard !closing, session.map(ObjectIdentifier.init) == identifier, var state = startup else { return }
+        if !state.video { log("received camera frame") }
+        if report.depth, !state.depth { log("received sceneDepth + confidenceMap") }
+        state.observe(video: true, depth: report.depth, tracking: report.tracking)
+        startup = state
+        videoReady = true
+        depthReady = report.depth
+        if state.profile == .video {
+            status = "仅相机预览。此会话未进入 LiDAR 采集。"
+            canRetry = ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
+        } else if !report.depth {
+            status = "相机已打开，正在等待 LiDAR 深度与置信图。"
+        } else if !report.tracking {
+            status = state.restoringMap ? "请对准上次扫描中可辨识的表面。" : "请对准有纹理的表面并缓慢移动，以稳定空间追踪。"
+        } else if state.beginSurvey() {
+            startup = state
+            createJournal(identifier: identifier, profile: state.profile)
+        }
+    }
+
+    private func createJournal(identifier: ObjectIdentifier, profile: CaptureStartup.Profile) {
+        status = "相机和深度已就绪，正在准备采集记录…"
         writer.async { [self] in
             do {
-                journal = try FieldJournal(store: store, project: project.id, calibration: calibration)
-                journal?.submap.fusionMode = weightedFusion ? "incidence_range_motion" : "uniform"
-                try journal?.writeStatus()
-                var prior: ARWorldMap?
-                if let id = project.mainSubmap {
-                    let url = try store.projectURL(project.id, "capture/submaps/\(id)/world-map.bin")
-                    if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 32 * RPContainer.block,
-                       let data = try? Data(contentsOf: url) {
-                        prior = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data)
-                    }
-                }
-                let map = prior
+                let sink = try FieldJournal(store: store, project: project.id, calibration: calibration)
+                sink.submap.fusionMode = weightedFusion ? "incidence_range_motion" : "uniform"
+                sink.submap.captureProfile = profile.rawValue
+                try sink.writeStatus()
+                journal = sink
                 DispatchQueue.main.async { [self] in
-                    guard !closing, let session else { return }
-                    configure(session, map: map)
+                    guard !closing, session.map(ObjectIdentifier.init) == identifier else { return }
+                    started = true
+                    canTakePhoto = photos
+                    status = "正在采集深度和相机位姿。"
+                    ingress.async { [self] in
+                        if ingressSession == identifier, !sequenceInterrupted { accepting = true }
+                    }
+                    startRoomPlan()
                 }
             } catch {
                 let message = error.localizedDescription
-                DispatchQueue.main.async { self.status = "无法开始扫描：\(message)" }
+                DispatchQueue.main.async {
+                    self.status = "相机已打开，无法创建采集记录。"
+                    self.warning = message
+                    let cause = error as NSError
+                    self.log("capture storage: \(cause.domain) \(cause.code)")
+                }
             }
         }
     }
 
-    private func configure(_ session: ARSession, map: ARWorldMap?) {
-        let config = ARWorldTrackingConfiguration()
-        config.worldAlignment = .gravity
-        config.frameSemantics.insert(.sceneDepth)
-        if ARWorldTrackingConfiguration.supportsFrameSemantics([.sceneDepth, .smoothedSceneDepth]) {
-            config.frameSemantics.insert(.smoothedSceneDepth)
+    private func startRoomPlan() {
+        guard useRoomPlan, startup?.profile == .meshDepth, let session,
+              #available(iOS 17, *), RoomCaptureSession.isSupported else { return }
+        let capture = RoomCaptureSession(arSession: session)
+        capture.delegate = self
+        roomPlan = capture
+        capture.run(configuration: RoomCaptureSession.Configuration())
+        if session.delegate !== self {
+            stopRoomPlan()
+            session.delegateQueue = ingress
+            session.delegate = self
+            warning = "同会话结构识别未能保留采集回调，继续使用 ARKit 分类。"
         }
-        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
-            config.sceneReconstruction = .meshWithClassification
-        } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
-            config.sceneReconstruction = .mesh
+    }
+
+    private func recover(from failure: CaptureStartup.Failure, note: String) {
+        guard let startup else { return }
+        log(note)
+        warning = note
+        switch startup.recover(from: failure) {
+        case .restart(let profile, let restoreMap):
+            prepare(profile, restoreMap: restoreMap)
+        case .preserveSurvey:
+            watchdog?.invalidate()
+            watchdog = nil
+            ingress.async { [self] in sequenceInterrupted = true; accepting = false }
+            stopRoomPlan()
+            status = "采集已中止，可保存已完成的数据。"
+        case .showFailure:
+            closeSession()
+            status = "相机未能持续工作。"
+            canRetry = true
         }
-        if photos, let preferred = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing {
-            config.videoFormat = preferred
-            canTakePhoto = true
-        }
-        config.initialWorldMap = map
-        triedRelocalization = map != nil
-        session.delegateQueue = ingress
-        session.delegate = self
-        ingress.async { self.accepting = true }
-        session.run(config, options: [.resetTracking, .removeExistingAnchors])
-        if #available(iOS 17, *), RoomCaptureSession.isSupported {
-            let capture = RoomCaptureSession(arSession: session)
-            capture.delegate = self
-            capture.run(configuration: RoomCaptureSession.Configuration())
-            roomPlan = capture
-        } else {
-            warning = "使用 ARKit 分类和后处理识别结构与对象。"
-        }
-        started = true
-        status = project.mainSubmap == nil ? "等待稳定追踪…" :
-            (map == nil ? "没有可用的原始世界地图，本次先保存为独立子图。" : "请对准上次扫描中可辨识的原有表面。")
+    }
+
+    private func log(_ message: String) {
+        if diagnostic.count >= 20 { diagnostic.removeFirst() }
+        diagnostic.append(message)
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        guard accepting, frame.timestamp-scheduledAt >= 0.16 else { return }
-        scheduledAt = frame.timestamp
+        let identifier = ObjectIdentifier(session)
+        guard ingressSession == identifier, !sequenceInterrupted else { return }
+        let tracking: Bool
         if case .normal = frame.camera.trackingState {
+            tracking = true
             normalSeen = true
         } else {
-            if normalSeen, case .limited(.relocalizing) = frame.camera.trackingState {
-                sequenceInterrupted = true
-                accepting = false
-                DispatchQueue.main.async { self.status = "追踪进入重新定位。请结束并保存当前独立数据块。" }
-            } else {
-                DispatchQueue.main.async { self.status = "追踪未稳定，保持画面有纹理并缓慢移动。" }
+            tracking = false
+            if accepting, normalSeen, case .limited(.relocalizing) = frame.camera.trackingState {
+                stopped(session, note: "采集中进入重新定位，当前坐标连续性无法确认。")
+                return
             }
-            return
         }
+        let depth = frame.sceneDepth.map(DepthAccess.supports) == true
+        let report = SensorReport(depth: depth, tracking: tracking)
+        if lastReport != report {
+            lastReport = report
+            DispatchQueue.main.async { self.observe(report, from: identifier) }
+        }
+        guard accepting, tracking, depth, frame.timestamp-scheduledAt >= 0.16 else { return }
+        scheduledAt = frame.timestamp
         guard slot.wait(timeout: .now()) == .success else { backpressure += 1; return }
         let skipped = backpressure
         let contiguous = !sequenceInterrupted
@@ -281,16 +505,31 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         }
     }
 
-    func sessionWasInterrupted(_ session: ARSession) { interrupted("系统中断追踪。请结束并保留已采集数据。") }
-
-    func session(_ session: ARSession, didFailWithError error: Error) {
-        interrupted("ARKit 采集停止：\(error.localizedDescription)")
+    func sessionWasInterrupted(_ session: ARSession) {
+        stopped(session, note: "iOS 中断了相机会话。", interruption: true)
     }
 
-    private func interrupted(_ message: String) {
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        let cause = error as NSError
+        stopped(session, note: "ARKit \(cause.domain) \(cause.code) · \(cause.localizedDescription)")
+    }
+
+    private func stopped(_ session: ARSession, note: String, interruption: Bool = false) {
+        let identifier = ObjectIdentifier(session)
+        guard ingressSession == identifier else { return }
         sequenceInterrupted = true
         accepting = false
-        DispatchQueue.main.async { self.status = message }
+        DispatchQueue.main.async { [self] in
+            guard !closing, self.session.map(ObjectIdentifier.init) == identifier else { return }
+            if interruption, startup?.surveyStarted != true {
+                log(note)
+                closeSession()
+                status = "系统暂时占用了相机。返回应用后可重试。"
+                canRetry = true
+            } else {
+                recover(from: .session, note: note)
+            }
+        }
     }
 
     func captureSession(_ session: RoomCaptureSession, didUpdate room: CapturedRoom) {
@@ -481,28 +720,41 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         guard ProcessInfo.processInfo.thermalState != .critical else { warning = "设备温度过高，高清补拍暂不可用。"; return }
         shotPending = true
         session.captureHighResolutionFrame { [weak self] frame, error in
-            guard let self else { return }
-            guard let frame else {
-                DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                guard let self, !self.closing else { return }
+                let regular = self.session?.currentFrame
+                guard let shot = frame ?? regular else {
                     self.shotPending = false
-                    self.warning = "高清捕获失败：\(error?.localizedDescription ?? "相机未返回照片")"
-                }
-                return
-            }
-            self.writer.async {
-                defer { DispatchQueue.main.async { self.shotPending = false } }
-                guard let journal = self.journal, !self.ended, self.writeFailure == nil else { return }
-                guard let image = self.jpeg(frame, dimension: nil) else {
-                    DispatchQueue.main.async { self.warning = "高清照片编码失败。" }
+                    self.warning = "相机会话未返回补拍画面。"
                     return
                 }
-                do {
-                    let metadata = self.frameRecord(frame, submap: journal.submap.id, jpeg: image, depth: nil, kind: "high_resolution_still")
-                    _ = try journal.append(metadata, jpeg: image.data)
-                    DispatchQueue.main.async { self.warning = "高清照片已保存，并记录该曝光帧的相机参数。" }
-                } catch {
-                    DispatchQueue.main.async { self.warning = error.localizedDescription }
-                }
+                let image = shot.capturedImage
+                let larger = regular.map {
+                    CVPixelBufferGetWidth(image) * CVPixelBufferGetHeight(image) >
+                        CVPixelBufferGetWidth($0.capturedImage) * CVPixelBufferGetHeight($0.capturedImage)
+                } ?? false
+                self.savePhoto(shot, highResolution: frame != nil && larger, usedStillAPI: frame != nil)
+            }
+        }
+    }
+
+    private func savePhoto(_ frame: ARFrame, highResolution: Bool, usedStillAPI: Bool) {
+        writer.async { [self] in
+            defer { DispatchQueue.main.async { self.shotPending = false } }
+            guard let journal, !ended, writeFailure == nil else { return }
+            guard let image = jpeg(frame, dimension: nil) else {
+                DispatchQueue.main.async { self.warning = "补拍照片编码失败。" }
+                return
+            }
+            do {
+                let kind = highResolution ? "high_resolution_still" : "manual_video_still"
+                let metadata = frameRecord(frame, submap: journal.submap.id, jpeg: image, depth: nil, kind: kind)
+                _ = try journal.append(metadata, jpeg: image.data)
+                let message = usedStillAPI ? "照片已保存 \(image.width) × \(image.height)。" :
+                    "系统高清补拍未返回图像。已保存实际相机帧 \(image.width) × \(image.height)。"
+                DispatchQueue.main.async { self.warning = message }
+            } catch {
+                DispatchQueue.main.async { self.warning = error.localizedDescription }
             }
         }
     }
@@ -532,11 +784,19 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     }
 
     private func closeSession() {
-        if #available(iOS 17, *) { roomPlan?.stop(pauseARSession: false) }
-        roomPlan?.delegate = nil
-        roomPlan = nil
+        watchdog?.invalidate()
+        watchdog = nil
+        stopRoomPlan()
         session?.pause()
         session?.delegate = nil
+        session = nil
+    }
+
+    private func stopRoomPlan() {
+        let capture = roomPlan
+        roomPlan = nil
+        capture?.delegate = nil
+        if #available(iOS 17, *) { capture?.stop(pauseARSession: false) }
     }
 
     private func finalize(_ frame: ARFrame?, journal: FieldJournal, relocalized: Bool, continuous: Bool, skipped: Int,
@@ -698,13 +958,18 @@ private final class DepthAccess {
     private let ds: Int
     private let cs: Int
 
+    static func supports(_ depth: ARDepthData) -> Bool {
+        let map = depth.depthMap
+        guard let confidence = depth.confidenceMap else { return false }
+        let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+        return (3...1024).contains(w) && (3...1024).contains(h) && CVPixelBufferGetWidth(confidence) == w
+            && CVPixelBufferGetHeight(confidence) == h && CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32
+            && CVPixelBufferGetPixelFormatType(confidence) == kCVPixelFormatType_OneComponent8
+    }
+
     init?(_ depth: ARDepthData) {
         let map = depth.depthMap
-        guard let confidence = depth.confidenceMap else { return nil }
-        let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
-        guard (3...1024).contains(w), (3...1024).contains(h), CVPixelBufferGetWidth(confidence) == w,
-              CVPixelBufferGetHeight(confidence) == h, CVPixelBufferGetPixelFormatType(map) == kCVPixelFormatType_DepthFloat32,
-              CVPixelBufferGetPixelFormatType(confidence) == kCVPixelFormatType_OneComponent8,
+        guard Self.supports(depth), let confidence = depth.confidenceMap,
               CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
         guard CVPixelBufferLockBaseAddress(confidence, .readOnly) == kCVReturnSuccess else {
             CVPixelBufferUnlockBaseAddress(map, .readOnly)
@@ -715,7 +980,7 @@ private final class DepthAccess {
             CVPixelBufferUnlockBaseAddress(map, .readOnly)
             return nil
         }
-        self.width = w; self.height = h
+        width = CVPixelBufferGetWidth(map); height = CVPixelBufferGetHeight(map)
         self.map = map; self.confidence = confidence; self.dp = dp; self.cp = cp
         ds = CVPixelBufferGetBytesPerRow(map); cs = CVPixelBufferGetBytesPerRow(confidence)
     }

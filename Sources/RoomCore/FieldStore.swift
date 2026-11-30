@@ -46,6 +46,7 @@ public struct FieldSubmap: Identifiable, Codable, Sendable {
     public var calibration: DepthCalibration?
     public var registration: Alignment?
     public var fusionMode: String?
+    public var captureProfile: String?
 
     public init(id: String = RPContainer.newID(), calibration: DepthCalibration? = nil) {
         self.id = id

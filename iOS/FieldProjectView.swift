@@ -15,9 +15,8 @@ struct FieldProjectView: View {
     @State private var selectedSubmap: String?
     @State private var isolatedModel: SurfaceModel?
     @State private var capture = false
-    @State private var configureCapture = false
-    @State private var calibration: DepthCalibration?
-    @State private var photos = true
+    @AppStorage("field.capture.photos") private var photos = true
+    @AppStorage("field.capture.roomPlan") private var roomPlan = false
     @AppStorage("field.capture.weightedFusion") private var weightedFusion = false
     @State private var busy = false
     @State private var message: String?
@@ -57,20 +56,10 @@ struct FieldProjectView: View {
         .navigationTitle(project?.name ?? "现场工程")
         .navigationBarTitleDisplayMode(.inline)
         .task { await reload() }
-        .sheet(isPresented: $configureCapture) {
-            CaptureSettings(photos: $photos, weightedFusion: $weightedFusion) { value in
-                calibration = value
-                configureCapture = false
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    capture = true
-                }
-            }
-        }
         .fullScreenCover(isPresented: $capture) {
             if let project {
-                FieldCaptureView(store: store, project: project, calibration: calibration, photos: photos,
-                                 weightedFusion: weightedFusion, finish: commitCapture)
+                FieldCaptureFlow(store: store, project: project, photos: $photos,
+                                 weightedFusion: $weightedFusion, roomPlan: $roomPlan, finish: commitCapture)
             }
         }
         .sheet(isPresented: $markEditor, onDismiss: { editingMark = nil }) {
@@ -102,7 +91,7 @@ struct FieldProjectView: View {
         GroupBox("现场采集") {
             VStack(alignment: .leading, spacing: 9) {
                 Button {
-                    configureCapture = true
+                    capture = true
                 } label: {
                     Label(project.geometryPath == nil ? "开始 LiDAR 采集" : "局部补扫", systemImage: "camera.viewfinder")
                 }.buttonStyle(.borderedProminent).disabled(busy)

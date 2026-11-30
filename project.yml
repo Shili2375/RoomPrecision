@@ -21,12 +21,12 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.roomprecision.survey
         SWIFT_VERSION: '5.0'
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_NSCameraUsageDescription: 用于 LiDAR 房间扫描与空间定位。
+        INFOPLIST_KEY_NSCameraUsageDescription: 用于实时现场预览、LiDAR 扫描、空间定位和拍照。
         INFOPLIST_KEY_CFBundleDisplayName: 精密测绘
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         TARGETED_DEVICE_FAMILY: '1,2'
-        MARKETING_VERSION: '0.5.0'
-        CURRENT_PROJECT_VERSION: '5'
+        MARKETING_VERSION: '0.5.1'
+        CURRENT_PROJECT_VERSION: '6'
         INFOPLIST_KEY_UIFileSharingEnabled: YES
         INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
         CODE_SIGN_STYLE: Automatic

@@ -47,6 +47,7 @@ struct CaptureSettings: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var photos: Bool
     @Binding var weightedFusion: Bool
+    @Binding var roomPlan: Bool
     let begin: (DepthCalibration?) -> Void
     @AppStorage("field.calibration.enabled") private var enabled = false
     @AppStorage("calMeasuredNear") private var nearObserved = ""
@@ -63,6 +64,9 @@ struct CaptureSettings: View {
                 Section("同会话采集") {
                     Toggle("自动拍照并允许高清补拍", isOn: $photos)
                     Toggle("按距离、视角和运动加权融合", isOn: $weightedFusion)
+                    if #available(iOS 17, *) {
+                        Toggle("同会话 RoomPlan 结构识别", isOn: $roomPlan)
+                    }
                     Text("深度、置信图和相机位姿持续保存在本机。房间结构使用设备支持的识别能力。").font(.caption)
                 }
                 Section("双点深度标定") {

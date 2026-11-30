@@ -1,6 +1,6 @@
 import SwiftUI
 import ARKit
-import SceneKit
+import AVFoundation
 import CoreVideo
 import simd
 import RoomCore
@@ -30,14 +30,15 @@ struct LiveScanView: View {
     }
 }
 
-struct CameraPreview:UIViewRepresentable {
+struct CameraPreview: View {
     let capture:LiveCapture
     let calibration:DepthCalibration?
     let recordRGBD:Bool
-    func makeUIView(context:Context)->ARSCNView {
-        let view=ARSCNView(frame:.zero);capture.start(view.session,calibration:calibration,recordRGBD:recordRGBD);return view
+    var body: some View {
+        CameraFramePreview(frame: { capture.previewFrame }, onAttach: {
+            capture.start(calibration: calibration, recordRGBD: recordRGBD)
+        })
     }
-    func updateUIView(_ uiView:ARSCNView,context:Context) {}
 }
 
 final class LiveCapture:NSObject,ObservableObject,ARSessionDelegate {
@@ -52,19 +53,43 @@ final class LiveCapture:NSObject,ObservableObject,ARSessionDelegate {
     @Published private(set) var keyframeCount=0
     @Published private(set) var lapCount=0
     @Published private(set) var centerDepthM:Double?
-    private weak var session:ARSession?
+    private var session: ARSession?
+    private var permissionRequest: UUID?
     private var lastTime:TimeInterval = -.infinity
     private var active=false
     @Published private(set) var interrupted=false
-    func start(_ session:ARSession,calibration:DepthCalibration?,recordRGBD:Bool) {
-        guard ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else{return}
+    var previewFrame: ARFrame? { session?.currentFrame }
+
+    func start(calibration: DepthCalibration?, recordRGBD: Bool) {
+        guard session == nil, permissionRequest == nil, ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) else { return }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            open(calibration: calibration, recordRGBD: recordRGBD)
+        case .notDetermined:
+            let token = UUID()
+            permissionRequest = token
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self, self.permissionRequest == token else { return }
+                    self.permissionRequest = nil
+                    if granted { self.open(calibration: calibration, recordRGBD: recordRGBD) }
+                    else { self.status = "相机访问未授权。" }
+                }
+            }
+        default:
+            status = "相机访问未授权。"
+        }
+    }
+
+    private func open(calibration: DepthCalibration?, recordRGBD: Bool) {
+        let session = ARSession()
         self.calibration=calibration;self.recorder=recordRGBD ? KeyframeRecorder():nil;self.session=session;session.delegate=self;session.delegateQueue=DispatchQueue.main
         let config=ARWorldTrackingConfiguration();config.worldAlignment = .gravity;config.frameSemantics.insert(.sceneDepth)
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {config.sceneReconstruction = .meshWithClassification}
         else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {config.sceneReconstruction = .mesh}
         active=true;session.run(config,options:[.resetTracking,.removeExistingAnchors])
     }
-    func stop(){active=false;session?.pause();session?.delegate=nil}
+    func stop(){active=false;permissionRequest=nil;session?.pause();session?.delegate=nil;session=nil}
     func nextLap(){guard fusion.count>=500,laps.count<7 else{return};laps.append(fusion.points());lapCount=laps.count;fusion=DepthFusion(voxelM:0.012,capacity:350_000);pointCount=0;status="开始下一轮，保持同一追踪会话。"}
     func archive()->RGBDArchive? {recorder?.archive(calibration:calibration)}
     func surface()->SurfaceModel? {MeshCapture.snapshot(session?.currentFrame)}
