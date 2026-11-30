@@ -54,14 +54,16 @@ final class PersistenceTests: XCTestCase {
                                                     "application/octet-stream", "reconstruction_asset") }
         let export = root.appendingPathComponent("scan.rpscan")
         for summary in [false,true] {
-            _ = try store.export(p, to: export, appVersion: "0.6.0", schema: nil, summary: summary,
+            let redactedURL = root.appendingPathComponent(summary ? "summary.rpscan" : "without-photos.rpscan")
+            _ = try store.export(p, to: redactedURL, appVersion: "0.6.0", schema: nil, summary: summary,
                                  includePhotos: false, coverage: nil, fit: nil)
-            let (redacted, _) = try RPContainer.inspect(export)
+            let (redacted, _) = try RPContainer.inspect(redactedURL)
             XCTAssertFalse(redacted.files.contains { $0.path.hasPrefix("reconstruction/") || $0.path.hasSuffix(".jpg") })
         }
         let sourceHash = try store.export(p, to: export, appVersion: "0.6.0", schema: nil, summary: false,
                                           includePhotos: true, coverage: nil, fit: nil)
         let (scan, _) = try RPContainer.inspect(export)
+        XCTAssertEqual(scan.files.filter { $0.path.hasSuffix("photo.jpg") }.count, 3)
         XCTAssertFalse(scan.files.contains { $0.path.hasPrefix("reconstruction/") })
         var header = RPPackageManifest(kind: "result", projectId: p.id, captureRevision: p.revision,
                                        createdAt: p.createdAt, appVersion: "0.6.0", device: "synthetic",
@@ -75,16 +77,19 @@ final class PersistenceTests: XCTestCase {
         let destination = FieldStore(root: root.appendingPathComponent("reopened"))
         let opened = try destination.importScan(export)
         let imported = try FieldReconstruction.importDraft(result, project: opened, store: destination)
+        XCTAssertEqual(imported.photo?.hasPhoto, first.photo?.hasPhoto)
         XCTAssertEqual(try FieldReconstruction.load(project: opened, store: destination)?.id, imported.id)
-        try RPContainer.write(header, sources: sources.filter { !$0.path.hasSuffix("atlas.png") }, to: result)
-        XCTAssertThrowsError(try FieldReconstruction.importDraft(result, project: opened, store: destination))
+        let missing = root.appendingPathComponent("missing-atlas.rprecon")
+        try RPContainer.write(header, sources: sources.filter { !$0.path.hasSuffix("atlas.png") }, to: missing)
+        XCTAssertThrowsError(try FieldReconstruction.importDraft(missing, project: opened, store: destination))
         var changed = opened
         changed.revision += 1
         XCTAssertThrowsError(try FieldReconstruction.load(project: changed, store: destination))
 
         header.inputManifestHash = String(repeating: "0", count: 64)
-        try RPContainer.write(header, sources: sources, to: result)
-        XCTAssertThrowsError(try FieldReconstruction.importDraft(result, project: opened, store: destination))
+        let wrongSource = root.appendingPathComponent("wrong-source.rprecon")
+        try RPContainer.write(header, sources: sources, to: wrongSource)
+        XCTAssertThrowsError(try FieldReconstruction.importDraft(wrongSource, project: opened, store: destination))
         XCTAssertEqual(try FieldReconstruction.load(project: opened, store: destination)?.id, imported.id)
         let saved = try destination.projectURL(p.id, "reconstruction/rev-1/" + imported.id.uuidString.lowercased() + "/surface.ply")
         var data = try Data(contentsOf: saved)

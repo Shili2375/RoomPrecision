@@ -145,6 +145,7 @@ struct FieldReconstruction: @unchecked Sendable {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let parent = try cache(project: project, store: store)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let extraction = parent.appendingPathComponent(".extract-" + RPContainer.newID(), isDirectory: true)
         defer { try? FileManager.default.removeItem(at: extraction) }
         let (manifest, _) = try RPContainer.inspect(url, extractTo: extraction)
