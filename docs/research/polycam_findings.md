@@ -17,4 +17,6 @@ A 表示可直接核查的行为或调用。A-文档与 A-二进制分别标出�
 
 相关公开资料见 [Polycam LiDAR Space](https://learn.poly.cam/hc/en-us/articles/36655587097620-How-to-Use-Space-Mode-with-LiDAR-enabled-devices)、[Polycam Object Mode](https://learn.poly.cam/hc/en-us/articles/27425185907348-How-to-Use-Object-Mode)、[原始数据导出](https://learn.poly.cam/hc/en-us/articles/38276871185044-How-to-Extract-Raw-Data-and-What-Is-Included)、[Apple RoomPlan 自定义 ARSession](https://developer.apple.com/videos/play/wwdc2023/10192/)、[Open3D RGB-D Integration](https://www.open3d.org/docs/latest/tutorial/pipelines/rgbd_integration.html) 和 [COLMAP Python 接口](https://github.com/colmap/colmap/blob/main/python/README.md)。
 
+对 RGB-D 路径作逐条指令核查后，确认一条分支在场景深度和平滑深度之间选择，汇合后检查所返回的深度对象，再从同一对象读取深度与置信图。另一路在同一保存的帧引用上取时间戳及图像，时间戳在该处乘以 1,000,000，实际导出时间单位仍需用 RAW ZIP 核对。在一条会话配置路径中，帧语义实参在两个值间选择，会话启动选项为零。这些是已定位路径的行为，具体模式与运行时开关的对应关系仍待验证。
+
 [功能对照矩阵](product_matrix.md) 记录入口、实现状态、验收和待办。算法参数与产品效果以 [配对真机试验](precision_experiments.md) 核验。

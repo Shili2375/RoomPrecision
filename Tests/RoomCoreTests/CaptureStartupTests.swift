@@ -46,6 +46,23 @@ final class CaptureStartupTests: XCTestCase {
         }
     }
 
+    func testLatePreviewDoesNotAcknowledgeFallbackOrNewSession() {
+        var preview = CapturePreview()
+        let initial = preview.attempt
+        XCTAssertTrue(preview.fallBackToSoftware())
+        let software = preview.attempt
+        XCTAssertTrue(preview.usesSoftware)
+        XCTAssertFalse(preview.didDraw(at: initial))
+        XCTAssertFalse(preview.fallBackToSoftware())
+        XCTAssertTrue(preview.didDraw(at: software))
+        preview.restart()
+        XCTAssertFalse(preview.usesSoftware)
+        XCTAssertFalse(preview.drawn)
+        XCTAssertFalse(preview.didDraw(at: software))
+        XCTAssertTrue(preview.didDraw(at: preview.attempt))
+        XCTAssertFalse(preview.fallBackToSoftware())
+    }
+
     func testCoverageCountsDistinctDepthCellsWithinItsBudget() {
         var survey = LiveSurveyCoverage(cellM: 0.25, capacity: 2)
         survey.observe(Point(Double.greatestFiniteMagnitude, 0, 0))

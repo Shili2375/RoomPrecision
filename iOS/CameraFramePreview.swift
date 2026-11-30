@@ -10,9 +10,10 @@ struct CameraFramePreview: UIViewRepresentable {
     var onAttach: () -> Void
     var onFirstPicture: () -> Void = {}
     var onPick: ((CGPoint) -> Void)?
+    var prefersSoftware = false
 
     func makeUIView(context: Context) -> CameraFrameSurface {
-        let surface = CameraFrameSurface(frame: .zero)
+        let surface = CameraFrameSurface(frame: .zero, prefersSoftware: prefersSoftware)
         updateUIView(surface, context: context)
         return surface
     }
@@ -33,21 +34,23 @@ final class CameraFrameSurface: UIView, MTKViewDelegate {
 
     private let imageView = UIImageView()
     private var metal: MTKView?
-    private let context: CIContext
+    private let metalContext: CIContext?
+    private lazy var softwareContext = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: true])
+    private let softwareQueue = DispatchQueue(label: "roomprecision.camera.preview.cpu", qos: .userInitiated)
     private let commandQueue: MTLCommandQueue?
     private let inFlight = DispatchSemaphore(value: 2)
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private var softwareTimer: Timer?
+    private var softwareDrawing = false
     private var firstFrameShown = false
     private var missingDrawable = 0
     private var shownTimestamp = -Double.infinity
     private var imageToView = CGAffineTransform.identity
 
-    override init(frame: CGRect) {
-        let device = MTLCreateSystemDefaultDevice()
+    init(frame: CGRect, prefersSoftware: Bool) {
+        let device = prefersSoftware ? nil : MTLCreateSystemDefaultDevice()
         commandQueue = device?.makeCommandQueue()
-        context = device.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
-            ?? CIContext(options: [.cacheIntermediates: false])
+        metalContext = device.map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
         super.init(frame: frame)
         clipsToBounds = true
         backgroundColor = .black
@@ -119,7 +122,7 @@ final class CameraFrameSurface: UIView, MTKViewDelegate {
         guard window != nil, view.drawableSize.width > 0, view.drawableSize.height > 0,
               let (image, timestamp, transform) = preparedFrame(width: view.drawableSize.width, height: view.drawableSize.height),
               inFlight.wait(timeout: .now()) == .success else { return }
-        guard let drawable = view.currentDrawable, let commands = commandQueue?.makeCommandBuffer() else {
+        guard let drawable = view.currentDrawable, let commands = commandQueue?.makeCommandBuffer(), let metalContext else {
             inFlight.signal()
             missingDrawable += 1
             if missingDrawable >= 8 { startSoftwarePreview() }
@@ -127,7 +130,7 @@ final class CameraFrameSurface: UIView, MTKViewDelegate {
         }
         missingDrawable = 0
         let size = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
-        context.render(image, to: drawable.texture, commandBuffer: commands, bounds: size, colorSpace: colorSpace)
+        metalContext.render(image, to: drawable.texture, commandBuffer: commands, bounds: size, colorSpace: colorSpace)
         commands.present(drawable)
         let permits = inFlight
         let reportsFirst = !firstFrameShown
@@ -149,21 +152,31 @@ final class CameraFrameSurface: UIView, MTKViewDelegate {
         metal?.isPaused = true
         metal?.isHidden = true
         shownTimestamp = -.infinity
-        let timer = Timer(timeInterval: 1/15, target: self, selector: #selector(drawSoftware(_:)), userInfo: nil, repeats: true)
+        let timer = Timer(timeInterval: 0.1, target: self, selector: #selector(drawSoftware(_:)), userInfo: nil, repeats: true)
         softwareTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
     @objc private func drawSoftware(_ timer: Timer) {
-        guard window != nil, bounds.width > 0, bounds.height > 0 else { return }
-        let factor = min(1, 720/max(bounds.width, bounds.height))
+        guard !softwareDrawing, window != nil, bounds.width > 0, bounds.height > 0 else { return }
+        let factor = min(1, 640/max(bounds.width, bounds.height))
         let w = max(1, (bounds.width*factor).rounded()), h = max(1, (bounds.height*factor).rounded())
-        guard let (image, timestamp, transform) = preparedFrame(width: w, height: h),
-              let cg = context.createCGImage(image, from: CGRect(x: 0, y: 0, width: w, height: h)) else { return }
-        imageView.image = UIImage(cgImage: cg)
-        imageToView = transform
-        shownTimestamp = timestamp
-        pictureShown()
+        guard let (image, timestamp, transform) = preparedFrame(width: w, height: h) else { return }
+        softwareDrawing = true
+        let context = softwareContext
+        let rect = CGRect(x: 0, y: 0, width: w, height: h)
+        softwareQueue.async { [weak self] in
+            let rendered = context.createCGImage(image, from: rect)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.softwareDrawing = false
+                guard self.window != nil, self.softwareTimer != nil, let rendered else { return }
+                self.imageView.image = UIImage(cgImage: rendered)
+                self.imageToView = transform
+                self.shownTimestamp = timestamp
+                self.pictureShown()
+            }
+        }
     }
 
     private func pictureShown() {

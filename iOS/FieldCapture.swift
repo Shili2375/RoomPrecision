@@ -78,11 +78,14 @@ struct FieldCaptureView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if ARWorldTrackingConfiguration.isSupported {
+                let preview = engine.preview
                 CameraFramePreview(frame: { engine.previewFrame }, onAttach: engine.attachPreview,
-                                   onFirstPicture: engine.pictureShown, onPick: { engine.measure(at: $0, stable: stable) })
+                                   onFirstPicture: { engine.pictureShown(at: preview.attempt) },
+                                   onPick: { engine.measure(at: $0, stable: stable) }, prefersSoftware: preview.usesSoftware)
+                    .id(preview.attempt)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                     .overlay(alignment: .center) {
-                        if engine.pictureVisible {
+                        if preview.drawn {
                             Image(systemName: "plus").foregroundStyle(.white).shadow(radius: 2).allowsHitTesting(false)
                         } else if !engine.canRetry {
                             ProgressView("打开相机").tint(.white).foregroundStyle(.white).allowsHitTesting(false)
@@ -192,7 +195,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
     @Published private(set) var canTakePhoto = false
     @Published private(set) var videoReady = false
     @Published private(set) var depthReady = false
-    @Published private(set) var pictureVisible = false
+    @Published private(set) var preview = CapturePreview()
     @Published private(set) var canRetry = false
     @Published private(set) var permissionBlocked = false
     @Published private(set) var footprint: LiveSurveyCoverage.Preview?
@@ -276,7 +279,8 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
                  "authorization=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)",
                  "worldTracking=\(ARWorldTrackingConfiguration.isSupported)",
                  "sceneDepth=\(ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth))",
-                 "frames=\(frames), video=\(videoReady), displayed=\(pictureVisible), depth=\(depthReady)"] + diagnostic).joined(separator: "\n")
+                 "frames=\(frames), video=\(videoReady), displayed=\(preview.drawn), depth=\(depthReady), softwareFallback=\(preview.usesSoftware)"]
+                + diagnostic).joined(separator: "\n")
     }
 
     func attachPreview() {
@@ -285,9 +289,12 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         authorize(preferCompatibility: false, restoreMap: true)
     }
 
-    func pictureShown() {
-        pictureVisible = true
+    func pictureShown(at attempt: Int) {
+        guard preview.didDraw(at: attempt) else { return }
         log("preview rendered")
+        if warning == "相机已送帧，正在切换兼容预览。" || warning == "兼容预览等待绘制。可使用相机诊断分享状态。" {
+            warning = nil
+        }
     }
 
     func applicationActive() {
@@ -365,6 +372,7 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
         startup = CaptureStartup(profile: profile, restoringMap: map != nil)
         videoReady = false
         depthReady = false
+        preview.restart()
         canRetry = false
         canTakePhoto = false
         let now = ProcessInfo.processInfo.systemUptime
@@ -424,8 +432,13 @@ final class FieldCaptureEngine: NSObject, ObservableObject, ARSessionDelegate, R
             recover(from: .noTracking, note: "未能及时恢复上次扫描的坐标。")
         } else if startup.video, now-lastFrameAt >= 7 {
             recover(from: .noVideo, note: "相机会话已停止发送新帧。")
-        } else if startup.video, !pictureVisible, now-attemptAt >= 6 {
-            warning = "系统已发送相机帧，预览尚未绘制。可使用相机诊断分享状态。"
+        } else if startup.video, !preview.drawn, now-attemptAt >= 6 {
+            if preview.fallBackToSoftware() {
+                log("preview timed out while frames were available; switched to CPU")
+                warning = "相机已送帧，正在切换兼容预览。"
+            } else {
+                warning = "兼容预览等待绘制。可使用相机诊断分享状态。"
+            }
         }
     }
 

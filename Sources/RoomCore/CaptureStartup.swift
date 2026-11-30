@@ -62,6 +62,35 @@ public struct CaptureStartup: Sendable {
     }
 }
 
+/// A late GPU completion must not mark a newer session's preview as visible.
+public struct CapturePreview: Sendable {
+    public private(set) var attempt = 0
+    public private(set) var drawn = false
+    public private(set) var usesSoftware = false
+
+    public init() {}
+
+    public mutating func restart() {
+        attempt += 1
+        drawn = false
+        usesSoftware = false
+    }
+
+    @discardableResult
+    public mutating func didDraw(at attempt: Int) -> Bool {
+        guard attempt == self.attempt, !drawn else { return false }
+        drawn = true
+        return true
+    }
+
+    public mutating func fallBackToSoftware() -> Bool {
+        guard !drawn, !usesSoftware else { return false }
+        attempt += 1
+        usesSoftware = true
+        return true
+    }
+}
+
 /// ARFrame's display transform maps normalized top-left camera coordinates to
 /// normalized top-left screen coordinates. Core Image uses bottom-left origins.
 public struct CameraDisplayMapping: Equatable, Sendable {
