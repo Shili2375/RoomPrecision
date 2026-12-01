@@ -225,8 +225,8 @@ private struct ProjectWorkspace: View {
                         Spacer()
                         if rebuilding { ProgressView() }
                     }
-                    Text(draft?.photo != nil ? "实景照片、结构与原始扫描可切换" :
-                         draft != nil ? "已有优化几何 · 照片覆盖不足" : "可查看原始诊断并处理现有扫描")
+                    Text(draft?.photo != nil ? "照片实景可预览" :
+                         draft != nil ? "已有优化几何 · 实景未生成" : "可查看原始观测和各图层状态")
                         .font(.caption).foregroundStyle(.secondary)
                     if let error=scene?.reconstructionError,main { Text(error).font(.caption).foregroundStyle(.orange) }
                     HStack {

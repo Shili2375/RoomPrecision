@@ -7,6 +7,7 @@ permissions:
   contents: read
 jobs:
   ios:
+    needs: offline
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
@@ -15,6 +16,10 @@ jobs:
         run: xcodebuild -version && swift --version
       - name: Test Swift core
         run: swift test
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-engineering-roundtrip
+          path: Tests/EngineeringFixture
       - name: Generate Xcode project
         run: |
           brew install xcodegen
@@ -63,3 +68,15 @@ jobs:
           python-version: '3.11'
       - run: pip install -r Offline/requirements-reconstruction.txt
       - run: cd Offline && python -m unittest discover -v -s . -p 'test_*.py'
+      - name: Build and independently verify engineering return package
+        run: |
+          python Offline/synthetic_project.py output/engineering
+          python Offline/room_project.py model output/engineering/synthetic.rpscan output/engineering/model_plan.json output/engineering/design.rpresult
+          python Offline/room_project.py verify output/engineering/synthetic.rpscan output/engineering/design.rpresult
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-engineering-roundtrip
+          path: |
+            output/engineering/synthetic.rpscan
+            output/engineering/design.rpresult
+          if-no-files-found: error

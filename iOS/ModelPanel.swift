@@ -369,14 +369,19 @@ struct ModelViewport:UIViewRepresentable {
             guard let view=g.view as? SCNView else{return}
             let p=g.location(in:view)
             func nearestVisibleHit(category: Int) -> SCNHitTestResult? {
+                let options: [SCNHitTestOption: Any] = [
+                    .categoryBitMask: category, .backFaceCulling: false, .clipToZRange: true,
+                    .searchMode: (parent.section == nil ? SCNHitTestSearchMode.closest : .all).rawValue
+                ]
+                let hits = view.hitTest(p, options: options)
+                guard let section = parent.section else { return hits.first }
                 guard let camera = view.pointOfView?.presentation else { return nil }
                 func depth(_ hit: SCNHitTestResult) -> Float {
                     -camera.convertPosition(hit.worldCoordinates, from: nil).z
                 }
-                return view.hitTest(p, options: [.categoryBitMask: category, .backFaceCulling: false,
-                                          .searchMode: SCNHitTestSearchMode.all.rawValue]).filter { hit in
+                return hits.filter { hit in
                     let world = hit.worldCoordinates
-                    return parent.section?.contains(Point(Double(world.x), Double(world.y), Double(world.z))) ?? true
+                    return section.contains(Point(Double(world.x), Double(world.y), Double(world.z)))
                 }.min { depth($0) < depth($1) }
             }
             if let onBoxPick = parent.onBoxPick,
