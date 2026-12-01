@@ -34,7 +34,10 @@ def prepare(scan, output, submap=None, max_frames=120):
                 if name is None:
                     continue
                 safe_path(name)
-                require(name.startswith(f"capture/submaps/{sid}/frames/") and frame.get("imageKind") in PHOTO_TYPES
+                folder = Path(name).parent.name
+                require((folder == fid or folder.endswith("-" + fid))
+                        and name == f"capture/submaps/{sid}/frames/{folder}/photo.jpg"
+                        and frame.get("imageKind") in PHOTO_TYPES
                         and name in files and files[name]["mediaType"] == "image/jpeg"
                         and 0 < files[name]["bytes"] <= 24*1024**2, "invalid photo payload")
                 subsets[sid].append(frame)

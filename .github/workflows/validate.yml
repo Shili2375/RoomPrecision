@@ -67,6 +67,11 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -r Offline/requirements-reconstruction.txt
+      - name: Exercise C ABI lifetime with AddressSanitizer and UndefinedBehaviorSanitizer
+        run: |
+          native=Sources/RoomReconstructionNative
+          clang++ -std=c++17 -O1 -g -DXA_MULTITHREADED=0 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I"$native/include" Tests/Native/reconstruction_lifetime.cpp "$native"/{Reconstruction,Geometry,Texture}.cpp "$native/vendor/xatlas.cpp" -o "$RUNNER_TEMP/native-test"
+          "$RUNNER_TEMP/native-test"
       - run: cd Offline && python -m unittest discover -v -s . -p 'test_*.py'
       - name: Build and independently verify engineering return package
         run: |

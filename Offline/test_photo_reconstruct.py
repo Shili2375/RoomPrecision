@@ -15,7 +15,7 @@ def ident(name):
     return str(uuid5(NAMESPACE_URL, "roomprecision.synthetic.photos/" + name))
 
 
-def make_photo_scan(folder, count=9):
+def make_photo_scan(folder, count=9, swap_photos=False):
     folder.mkdir(parents=True, exist_ok=True)
     width, height, focal = 720, 540, 670.
     intrinsic = [focal, focal, width/2, height/2]
@@ -60,6 +60,8 @@ def make_photo_scan(folder, count=9):
         records.append(dict(id=fid, submapId=sid, timestamp=i, width=width, height=height, intrinsics=intrinsic,
                             cameraToWorld=pose.ravel(order="F").tolist(), imageKind="photogrammetry_rgb", photo=path))
     index = folder/"frame-index.jsonl"
+    if swap_photos:
+        records[0]["photo"], records[1]["photo"] = records[1]["photo"], records[0]["photo"]
     index.write_bytes(b"".join(json_bytes(row)+b"\n" for row in records))
     files["capture/frames.jsonl"] = index, "application/x-ndjson", "camera_frames"
     manifest = dict(schemaVersion=1, kind="scan", projectId=ident("project"), captureRevision=1,
@@ -72,6 +74,13 @@ def make_photo_scan(folder, count=9):
 
 
 class PhotoReconstructionTests(unittest.TestCase):
+    def test_swapped_photos_in_same_submap_are_rejected(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            scan = make_photo_scan(root/"source", count=2, swap_photos=True)
+            with self.assertRaisesRegex(ValueError, "invalid photo payload"):
+                prepare(scan, root/"photos")
+
     def test_prepares_only_verified_photos_and_explicit_pose(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
